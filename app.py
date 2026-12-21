@@ -32,6 +32,7 @@ from inventario.pantallas.admin import pantalla_admin
 from inventario.pantallas.configuracion import pantalla_configuracion
 from inventario.pantallas.conteo import pantalla_inventario, pantalla_sesion, pantalla_zonas
 from inventario.pantallas.importar import pantalla_importar
+from inventario.pantallas.inicio import pantalla_inicio
 from inventario.pantallas.precios import pantalla_precios
 from inventario.pantallas.resultados import pantalla_analisis, pantalla_resultados
 from inventario.pantallas.seguridad import pantalla_seguridad_y_respaldo
@@ -41,6 +42,7 @@ from inventario.utilidades import mostrar_error_google
 
 # ruta interna -> (nombre visible, pantalla). El orden es el orden del menú.
 PRINCIPALES = {
+    "Inicio": ("Panel", pantalla_inicio),
     "Precios": ("Precios", pantalla_precios),
     "Sesión": ("Contar", pantalla_sesion),
     "Inventario": ("Inventario", pantalla_inventario),
@@ -84,6 +86,15 @@ CSS = """
 [data-testid="stMain"] [data-testid="stForm"], [data-testid="stMain"] [data-testid="stMetric"], [data-testid="stMain"] [data-testid="stExpander"] details { background: #fff; border: 0; border-radius: 24px; box-shadow: 0 18px 36px rgba(132,139,200,.18); padding: 14px; }
 [data-testid="stMain"] .stButton > button[kind="primary"], [data-testid="stMain"] [data-testid="stFormSubmitButton"] button { background: #5563d6 !important; border-color: #5563d6 !important; color: #fff !important; border-radius: 14px; }
 .titulo { color: #363949; }
+[data-testid="stMain"] [data-testid="stMainBlockContainer"] { max-width: 1240px !important; padding: 3.5rem 2rem 2rem !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding-top: 0; }
+.stApp [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: .2rem !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button { min-height: 40px !important; border: 0 !important; border-left: 5px solid transparent !important; background: transparent !important; box-shadow: none !important; justify-content: flex-start !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button * { color: #50546a !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #e3e6fb !important; border-left-color: #5563d6 !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #2f3aa8 !important; font-weight: 700 !important; }
+.stApp [data-testid="stSidebar"] .marca { padding: 0; margin-bottom: 8px; gap: 2px; }
+@media (max-width: 640px) { [data-testid="stMain"] [data-testid="stMainBlockContainer"] { padding: 3.5rem .8rem 1.5rem !important; } }
 </style>
 """
 
@@ -255,7 +266,7 @@ def titulo_simple(titulo="", *args, **kwargs):
     st.markdown(f'<div class="titulo">{html.escape(str(titulo))}</div>', unsafe_allow_html=True)
 
 
-for _pantalla in (pantalla_precios, pantalla_sesion, pantalla_inventario, pantalla_zonas, pantalla_resultados,
+for _pantalla in (pantalla_inicio, pantalla_precios, pantalla_sesion, pantalla_inventario, pantalla_zonas, pantalla_resultados,
                   pantalla_analisis, pantalla_importar, pantalla_configuracion, pantalla_admin,
                   pantalla_seguridad_y_respaldo):
     _modulo = sys.modules.get(_pantalla.__module__)
@@ -367,10 +378,15 @@ st.markdown(CSS, unsafe_allow_html=True)
 # --- menú lateral (en celular se abre con la flecha de arriba) ---
 with st.sidebar:
     cabecera()
-    for ruta in [r for r in ("Precios", "Escáner", "Sesión") if r in permitidas]:
-        boton(ruta, st, "barra")
-    for ruta in [r for r in permitidas if r not in ("Precios", "Escáner", "Sesión")]:
+    principales = [r for r in ("Inicio", "Precios", "Escáner", "Sesión", "Inventario", "Zonas",
+                               "Resultados", "Análisis") if r in permitidas]
+    for ruta in principales:
         boton(ruta, st, "menu")
+    ajustes = [r for r in permitidas if r not in principales]
+    if ajustes:
+        with st.expander("Ajustes", expanded=st.session_state.pagina in ajustes):
+            for ruta in ajustes:
+                boton(ruta, st, "menu")
     st.divider()
     if st.button("Cerrar sesión", key="salir", use_container_width=True):
         _cerrar_sesion("cierre voluntario")
