@@ -95,6 +95,12 @@ CSS = """
 .stApp [data-testid="stSidebar"] [data-testid="stButton"] button p { text-align: left; width: 100%; }
 .stApp .titulo { margin: 0 0 14px; }
 @media (max-width: 640px) { .stApp [data-testid="stMain"] [data-testid="stMainBlockContainer"] { padding: 3.5rem .8rem 1.5rem !important; } }
+[data-testid="stHorizontalBlock"]:has(.solo-movil) { display: none !important; }
+@media (max-width: 640px) {
+[data-testid="stHorizontalBlock"]:has(.solo-movil) { display: flex !important; flex-wrap: nowrap !important; gap: 8px; position: sticky; top: 3.75rem; z-index: 50; background: #fafafa; padding: 6px 0; }
+[data-testid="stHorizontalBlock"]:has(.solo-movil) > div { min-width: 0 !important; }
+[data-testid="stHorizontalBlock"]:has(.solo-movil) [data-testid="stElementContainer"]:has(.solo-movil) { display: none; }
+}
 </style>
 """
 
@@ -395,6 +401,14 @@ with st.sidebar:
 if not permitidas:
     st.warning("Tu usuario no tiene acceso a estas secciones. Pide el permiso al administrador.")
     st.stop()
+
+# --- accesos fijos, solo en celular ---
+movil = [r for r in ("Precios", "Sesión") if r in permitidas]
+if movil:
+    columnas = st.columns(len(movil))
+    columnas[0].markdown('<span class="solo-movil"></span>', unsafe_allow_html=True)
+    for columna, ruta in zip(columnas, movil):
+        boton(ruta, columna, "movil")
 
 # --- pantalla actual ---
 try:
