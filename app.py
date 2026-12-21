@@ -1,4 +1,4 @@
-"""Premium Stock V2.0 | Punto de entrada de Streamlit.
+"""Premium Stock V3.0 Enterprise | Punto de entrada de Streamlit.
 
 Ejecutar: streamlit run app.py
 Reemplaza únicamente app.py. Requiere los módulos, activos, configuración
@@ -8,13 +8,15 @@ import html
 import logging
 import os
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
 from inventario.contexto import _estatica, BASE_DIR, backend, cfg, empresa_id, refrescar_conexion
 
 _LOG = logging.getLogger(__name__)
-VERSION_UI = "2.0"
+VERSION_UI = "3.0 Enterprise"
 
 # Antes de cualquier elemento de Streamlit: configuración estática multiempresa.
 _est = _estatica(empresa_id())
@@ -102,9 +104,9 @@ DESCRIPCIONES = {
 CSS_V2 = """
 <style>
 :root {
-    --ps-accent: #24745d;
-    --ps-accent-dark: #123e35;
-    --ps-soft: #e8f4ef;
+    --ps-accent: #c92335;
+    --ps-accent-dark: #142139;
+    --ps-soft: #fff0f1;
 }
 [data-testid="stMainBlockContainer"], .main .block-container {
     max-width: 1536px;
@@ -150,8 +152,8 @@ CSS_V2 = """
     position: relative;
     overflow: hidden;
     isolation: isolate;
-    padding: clamp(1.05rem, 2.5vw, 1.75rem);
-    background: linear-gradient(120deg, #113e34 0%, #1b5446 70%, #26745e 100%);
+    padding: clamp(.9rem, 2vw, 1.35rem);
+    background: linear-gradient(120deg, #111c30 0%, #1d2b43 70%, #65303f 100%);
     color: #fff;
     border-radius: 18px;
     border: 1px solid rgba(255,255,255,.10);
@@ -177,7 +179,7 @@ CSS_V2 = """
     align-items: center;
     gap: .6rem;
     flex-wrap: wrap;
-    color: #d1e7dd;
+    color: #e3e8f1;
     font-size: .79rem;
     font-weight: 650;
     letter-spacing: .035em;
@@ -193,7 +195,7 @@ CSS_V2 = """
 }
 .ps-shell .ps-description {
     margin: 0;
-    color: #e2f2eb;
+    color: #f1f3f8;
     font-size: .9rem;
     line-height: 1.5;
     max-width: 48rem;
@@ -210,12 +212,24 @@ CSS_V2 = """
     border-left: 3px solid var(--ps-accent);
     border-radius: 0 10px 10px 0;
     color: inherit;
-    background: rgba(36,116,93,.065);
+    background: rgba(201,35,53,.065);
     line-height: 1.45;
     overflow-wrap: anywhere;
 }
 .ps-brand strong { display: block; font-size: 1.08rem; }
 .ps-brand span { font-size: .84rem; opacity: .85; }
+ .ps-work { border: 1px solid rgba(120,130,150,.24); border-radius: 14px; padding: .9rem; min-height: 100px; margin-bottom: .25rem; }
+.ps-work strong { display:block; font-size:1rem; margin:.25rem 0; }
+.ps-work small { display:block; opacity:.8; line-height:1.45; }
+.ps-kicker { font-size:.72rem; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color: #c92335; }
+.ps-work { border-top: 3px solid var(--ps-accent); background: rgba(125,135,150,.035); }
+.ps-work strong { letter-spacing: -.015em; }
+[data-testid="stMain"] [data-testid="stTextInput"] input { min-height: 42px; }
+@media (max-width: 760px) {
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] { min-width: min(100%, 230px); }
+}
+.ps-section { font-size:1.1rem; font-weight:700; margin:.6rem 0 .2rem; }
 @media (max-width: 760px) {
     [data-testid="stMainBlockContainer"], .main .block-container {
         padding: 1.5rem .85rem 1.5rem;
@@ -270,31 +284,250 @@ def _acceso_agrupado(destino):
     st.session_state["_ps_destino_pendiente"] = destino
 
 
-def _navegacion_agrupada(pagina, autorizadas):
-    """Atajos por proceso; el menú lateral original se mantiene operativo."""
-    visibles = [(g, [p for p in rutas if p in autorizadas])
-                for g, rutas in GRUPOS]
-    visibles = [(g, rutas) for g, rutas in visibles if rutas]
-    if not visibles:
-        return
+# Guías de trabajo: describen acciones, no afirman que existan alertas reales.
+FLUJOS = (
+    ("01 · Control diario", "Vencimientos", "Revisar vencimientos", "Identifica mercadería que necesita atención y prioriza su revisión."),
+    ("02 · Disponibilidad", "Inventario", "Consultar existencias", "Verifica los productos registrados antes de reponer o contar."),
+    ("03 · Abastecimiento", "Compras Inteligentes", "Planificar compras", "Consulta las recomendaciones disponibles antes de emitir pedidos."),
+    ("04 · Exactitud", "Sesión", "Realizar conteo", "Registra el conteo físico y revisa las diferencias en el flujo existente."),
+    ("05 · Seguimiento", "Órdenes de Compra", "Revisar pedidos", "Consulta las órdenes de abastecimiento registradas."),
+    ("06 · Gestión", "Resultados", "Evaluar resultados", "Consulta los resultados de los inventarios realizados."),
+)
 
-    with st.expander("Navegación por procesos", expanded=(pagina == "Inicio")):
-        st.caption("Selecciona una sección habilitada para tu perfil.")
-        columnas = st.columns(len(visibles))
-        for columna, (grupo, rutas) in zip(columnas, visibles):
-            with columna:
-                st.markdown(f'<div class="ps-nav-title">{_texto(grupo)}</div>',
-                            unsafe_allow_html=True)
-                for ruta in rutas:
-                    etiqueta = ETIQUETAS.get(ruta, ruta)
-                    st.button(
-                        etiqueta,
-                        key=f"_ps_nav_v2_{ruta}",
-                        disabled=(ruta == pagina),
-                        use_container_width=True,
-                        on_click=_acceso_agrupado,
-                        args=(ruta,),
-                    )
+
+def _boton_ruta(ruta, etiqueta, clave, pagina=None):
+    st.button(etiqueta, key=clave, disabled=ruta == pagina,
+              use_container_width=True, on_click=_acceso_agrupado, args=(ruta,))
+
+
+# Guías de operación: no sustituyen las validaciones de los módulos.
+GUIAS = {
+    "Inventario": ("Busca el producto por nombre o código.", "Revisa la existencia y la ubicación disponibles.", "Si hay diferencias, utiliza el proceso de conteo o movimientos autorizado."),
+    "Sesión": ("Selecciona la sesión y zona correspondientes.", "Registra las cantidades físicas encontradas.", "Revisa las diferencias antes de finalizar según el flujo original."),
+    "Zonas": ("Identifica la ubicación física que deseas gestionar.", "Revisa los productos asociados y utiliza las opciones disponibles."),
+    "Movimientos": ("Identifica el producto y el tipo de movimiento.", "Comprueba cantidad y motivo antes de confirmar.", "Verifica el registro en el historial disponible."),
+    "Precios": ("Busca el producto y revisa su precio vigente.", "Verifica el costo y el nuevo precio antes de guardar cambios."),
+    "Vencimientos": ("Revisa las fechas y lotes disponibles.", "Separa los productos vencidos de los aptos para venta.", "Registra las acciones mediante los procesos autorizados."),
+    "Compras Inteligentes": ("Revisa las recomendaciones disponibles.", "Contrasta existencias, demanda y presupuesto antes de decidir.", "Utiliza órdenes de compra si corresponde."),
+    "Órdenes de Compra": ("Consulta los pedidos existentes antes de crear otro.", "Verifica proveedor, cantidades y costos.", "Revisa el estado del pedido en el módulo."),
+    "Resultados": ("Selecciona el periodo o sesión disponible.", "Revisa las diferencias y los resultados registrados."),
+    "Análisis": ("Selecciona los filtros disponibles.", "Interpreta los indicadores considerando el periodo y la cobertura de datos."),
+    "Importar datos": ("Utiliza el formato de importación disponible.", "Comprueba códigos, cantidades y duplicados antes de cargar.", "Revisa el resultado de la importación."),
+    "Seguridad y respaldos": ("Consulta las opciones de respaldo disponibles.", "Verifica el alcance antes de ejecutar una restauración."),
+    "Configuración": ("Verifica la empresa y los parámetros que deseas modificar.", "Revisa el impacto antes de guardar."),
+    "Administración": ("Identifica el usuario o perfil correspondiente.", "Otorga únicamente los permisos necesarios."),
+}
+
+
+def _espacio_usuario():
+    # Estado auxiliar efímero: nunca se escribe en el almacenamiento comercial.
+    # Reiniciar si cambia la empresa o el usuario; no usarlo para autorización.
+    identidad = (str(empresa_id()), str(st.session_state.get("usuario")))
+    if st.session_state.get("_ps_workspace_owner") != identidad:
+        for k in list(st.session_state.keys()):
+            if str(k).startswith("_ps_ws_"):
+                del st.session_state[k]
+        st.session_state["_ps_workspace_owner"] = identidad
+    st.session_state.setdefault("_ps_ws_favs", [])
+    st.session_state.setdefault("_ps_ws_recent", [])
+
+
+def _favorito(ruta):
+    favoritos = list(st.session_state.get("_ps_ws_favs", []))
+    if ruta in favoritos:
+        favoritos.remove(ruta)
+    else:
+        favoritos.append(ruta)
+    st.session_state["_ps_ws_favs"] = favoritos
+
+
+def _registrar_visita(ruta, autorizadas):
+    if ruta not in autorizadas or ruta not in PAGINAS_FUNCIONES:
+        return
+    recientes = st.session_state["_ps_ws_recent"]
+    st.session_state["_ps_ws_recent"] = [ruta] + [p for p in recientes if p != ruta][:5]
+
+
+def _navegacion_agrupada(pagina, autorizadas, expandido=False):
+    with st.expander("Directorio de herramientas", expanded=expandido):
+        consulta = st.text_input("Buscar una herramienta", placeholder="Ej. compras, precios, conteo", key="_ps_ws_tools_query").strip().casefold()
+        import unicodedata
+        def normalizar(t):
+            return "".join(c for c in unicodedata.normalize("NFD", t.casefold()) if not unicodedata.combining(c))
+        encontrados = 0
+        for grupo, rutas in GRUPOS:
+            visibles = [p for p in rutas if p in autorizadas and normalizar(consulta) in normalizar(p + " " + ETIQUETAS.get(p,p) + " " + DESCRIPCIONES.get(p, ""))]
+            if not visibles:
+                continue
+            st.markdown(f"**{grupo}**")
+            encontrados += len(visibles)
+            for inicio in range(0, len(visibles), 2):
+                bloque = visibles[inicio:inicio+2]
+                for col, ruta in zip(st.columns(2), bloque):
+                    with col:
+                        _boton_ruta(ruta, ETIQUETAS.get(ruta,ruta), f"_ps_dir_{ruta}", pagina)
+                        st.caption(DESCRIPCIONES.get(ruta,""))
+        if not encontrados:
+            st.info("No encontramos herramientas disponibles con esa búsqueda.")
+
+
+def _accesos_personales(autorizadas):
+    favoritos = [p for p in st.session_state["_ps_ws_favs"] if p in autorizadas and p in PAGINAS_FUNCIONES and p != "Inicio"]
+    recientes = [p for p in st.session_state["_ps_ws_recent"] if p in autorizadas and p in PAGINAS_FUNCIONES and p != "Inicio"]
+    with st.expander("Mi espacio de trabajo", expanded=bool(favoritos)):
+        st.caption("Tus accesos de esta sesión. No modifican los datos de la empresa.")
+        for titulo, rutas, prefijo in (("Favoritos", favoritos, "fav"), ("Visitados recientemente", recientes, "rec")):
+            st.markdown(f"**{titulo}**")
+            if not rutas:
+                st.caption("Aún no tienes accesos en esta sección.")
+            for i in range(0,len(rutas),3):
+                for col, ruta in zip(st.columns(3), rutas[i:i+3]):
+                    with col:
+                        _boton_ruta(ruta, ETIQUETAS.get(ruta,ruta), f"_ps_{prefijo}_{ruta}")
+
+
+def _guardar_revision(ruta, clave):
+    revisiones = dict(st.session_state.get("_ps_ws_reviews", {}))
+    revisiones[ruta] = bool(st.session_state.get(clave, False))
+    st.session_state["_ps_ws_reviews"] = revisiones
+
+
+# Flujos transversales: las confirmaciones son personales, nunca contabilizan stock.
+PROCESOS = {
+    "Recepción de mercadería": (("Órdenes de Compra", "Contrastar pedido y entrega"), ("Movimientos", "Registrar el ingreso mediante el módulo"), ("Inventario", "Comprobar las existencias"), ("Vencimientos", "Revisar fechas y lotes")),
+    "Control de inventario": (("Zonas", "Identificar ubicación"), ("Sesión", "Realizar conteo físico"), ("Resultados", "Revisar diferencias")),
+    "Planificación de compras": (("Inventario", "Revisar disponibilidad"), ("Compras Inteligentes", "Evaluar sugerencias"), ("Órdenes de Compra", "Gestionar pedido")),
+    "Prevención de pérdidas": (("Vencimientos", "Identificar mercadería en riesgo"), ("Movimientos", "Registrar acciones autorizadas"), ("Resultados", "Consultar resultados")),
+}
+
+
+def _fecha_local():
+    try:
+        return datetime.now(ZoneInfo("America/Lima"))
+    except Exception:
+        from datetime import timezone, timedelta
+        return datetime.now(timezone(timedelta(hours=-5)))
+
+
+def _normalizar_dia():
+    dia = _fecha_local().date().isoformat()
+    if st.session_state.get("_ps_ws_day") != dia:
+        for k in list(st.session_state.keys()):
+            if str(k).startswith(("_ps_ws_check_", "_ps_ws_step_")):
+                del st.session_state[k]
+        st.session_state["_ps_ws_day"] = dia
+        st.session_state["_ps_ws_reviews"] = {}
+        st.session_state["_ps_ws_process"] = {}
+    return dia
+
+
+def _guardar_paso(proceso, indice, clave):
+    estados = dict(st.session_state.get("_ps_ws_process", {}))
+    pasos = dict(estados.get(proceso, {}))
+    pasos[str(indice)] = bool(st.session_state.get(clave, False))
+    estados[proceso] = pasos
+    st.session_state["_ps_ws_process"] = estados
+
+
+def _procesos(autorizadas):
+    disponibles = [n for n, pasos in PROCESOS.items() if any(r in autorizadas for r, _ in pasos)]
+    if not disponibles:
+        st.info("No hay procesos disponibles para tu perfil.")
+        return
+    nombre = st.selectbox("¿Qué proceso vas a realizar?", disponibles, key="_ps_ws_process_choice")
+    pasos = PROCESOS[nombre]
+    estado = st.session_state.get("_ps_ws_process", {}).get(nombre, {})
+    visibles = [(i,r,t) for i,(r,t) in enumerate(pasos) if r in autorizadas]
+    total = len(visibles)
+    hechos = sum(bool(estado.get(str(i))) for i,_,_ in visibles)
+    st.progress(hechos / total, text=f"{hechos} de {total} pasos de revisión personal")
+    if total != len(pasos):
+        st.caption("Algunos pasos requieren otro perfil. Coordina con el responsable autorizado.")
+    for i,ruta,titulo in visibles:
+        with st.container(border=True):
+            a,b = st.columns([3,1])
+            with a:
+                st.markdown(f"**{i+1:02d} · {titulo}**")
+                clave = f"_ps_ws_step_{nombre}_{i}"
+                st.session_state.setdefault(clave, bool(estado.get(str(i))))
+                st.checkbox("Marcar como revisado", key=clave, on_change=_guardar_paso, args=(nombre,i,clave))
+            with b:
+                _boton_ruta(ruta, "Abrir módulo", f"_ps_flow_{nombre}_{i}")
+    st.caption("Seguimiento personal de esta sesión y fecha. Marcar un paso no registra ni aprueba operaciones comerciales.")
+
+
+def _exportar_jornada(autorizadas):
+    import csv
+    import io
+    salida = io.StringIO()
+    writer = csv.writer(salida)
+    writer.writerow(["Fecha", "Proceso", "Paso", "Revision personal"])
+    estados = st.session_state.get("_ps_ws_process", {})
+    for nombre,pasos in PROCESOS.items():
+        for i,(ruta,titulo) in enumerate(pasos):
+            if ruta in autorizadas:
+                writer.writerow([_fecha_local().date().isoformat(), nombre, titulo, "Revisado" if estados.get(nombre,{}).get(str(i)) else "Pendiente"])
+    st.download_button("Descargar seguimiento personal (CSV)", salida.getvalue().encode("utf-8-sig"), file_name="seguimiento_jornada.csv", mime="text/csv", key="_ps_export_day", use_container_width=True)
+
+
+def _centro_gestion(autorizadas):
+    _normalizar_dia()
+    fecha = _fecha_local()
+    saludo = "Buenos días" if fecha.hour < 12 else "Buenas tardes" if fecha.hour < 19 else "Buenas noches"
+    st.caption(f"{saludo} · {fecha:%d/%m/%Y} · Hora Perú")
+    opciones = ("Resumen del negocio", "Procesos guiados", "Mi espacio", "Todas las herramientas")
+    vista = st.radio("Espacio de trabajo", opciones, horizontal=True, key="_ps_ws_home_view", label_visibility="collapsed")
+    if vista == opciones[0]:
+        # Indicadores originales primero: no duplicar ni inventar cifras.
+        pantalla_inicio()
+        st.markdown("### Acciones de operación")
+        disponibles = [f for f in FLUJOS if f[1] in autorizadas]
+        for i in range(0,len(disponibles),3):
+            for col, (_,ruta,titulo,detalle) in zip(st.columns(3), disponibles[i:i+3]):
+                with col:
+                    with st.container(border=True):
+                        st.markdown(f"**{titulo}**")
+                        st.caption(detalle)
+                        _boton_ruta(ruta, "Abrir", f"_ps_work_{ruta}")
+    elif vista == opciones[1]:
+        st.markdown("### Ejecuta un proceso de principio a fin")
+        _procesos(autorizadas)
+        _exportar_jornada(autorizadas)
+    elif vista == opciones[2]:
+        _accesos_personales(autorizadas)
+        st.markdown("### Revisión diaria")
+        disponibles = [f for f in FLUJOS if f[1] in autorizadas]
+        for _,ruta,titulo,detalle in disponibles:
+            clave = f"_ps_ws_check_{ruta}"
+            st.session_state.setdefault(clave, st.session_state.get("_ps_ws_reviews",{}).get(ruta,False))
+            st.checkbox(titulo,key=clave,help=detalle,on_change=_guardar_revision,args=(ruta,clave))
+        if disponibles:
+            hechos = sum(bool(st.session_state.get("_ps_ws_reviews",{}).get(f[1])) for f in disponibles)
+            st.progress(hechos/len(disponibles),text=f"{hechos} de {len(disponibles)} revisiones")
+        st.caption("Preferencias y revisiones temporales, no registros comerciales.")
+    else:
+        _navegacion_agrupada("Inicio", autorizadas, expandido=True)
+
+
+def _ayuda_contextual(pagina, autorizadas):
+    with st.expander("Guía rápida de esta sección", expanded=False):
+        st.write(DESCRIPCIONES.get(pagina, "Consulta las opciones disponibles."))
+        for i, paso in enumerate(GUIAS.get(pagina, ()), 1):
+            st.markdown(f"{i}. {paso}")
+        st.caption("Los registros se gestionan mediante los formularios originales de cada módulo.")
+
+
+def _barra_trabajo(pagina, autorizadas):
+    if pagina == "Inicio":
+        return
+    a,b = st.columns(2)
+    with a:
+        if "Inicio" in autorizadas:
+            _boton_ruta("Inicio", "← Centro de gestión", "_ps_top_home")
+    with b:
+        favorito = pagina in st.session_state["_ps_ws_favs"]
+        st.button("Quitar de favoritos" if favorito else "Guardar en favoritos", key="_ps_top_fav", use_container_width=True, on_click=_favorito, args=(pagina,))
+    _ayuda_contextual(pagina, autorizadas)
 
 
 def _cerrar_por_tiempo(motivo):
@@ -367,13 +600,24 @@ except Exception as exc:
 # --- acceso ---
 if not st.session_state.autenticado:
     # Las marcas de tiempo no deben heredarse de una sesión anterior.
-    for _k in ("login_timestamp", "ultima_actividad", "_ps_destino_pendiente"):
+    for _k in ("login_timestamp", "ultima_actividad", "_ps_destino_pendiente", "_ps_workspace_owner"):
         st.session_state.pop(_k, None)
-    st.markdown(
-        f'<div class="ps-brand"><strong>{_marca()}</strong>'
-        f'<span>Gestión de inventarios · V{VERSION_UI}</span></div>',
-        unsafe_allow_html=True,
-    )
+    # Estilos exclusivos del acceso; no afectan las pantallas autenticadas.
+    st.markdown("""<style>
+    [data-testid="stMainBlockContainer"], .main .block-container {
+        padding-top: 1rem;
+        padding-bottom: 1rem;
+    }
+    [data-testid="stMain"] [data-testid="stFormSubmitButton"] button {
+        background: #c92335 !important;
+        border-color: #c92335 !important;
+        color: #fff !important;
+    }
+    [data-testid="stMain"] [data-testid="stFormSubmitButton"] button:hover {
+        background: #a91d2d !important;
+        border-color: #a91d2d !important;
+    }
+    </style>""", unsafe_allow_html=True)
     try:
         pantalla_login()
     except Exception as exc:
@@ -410,10 +654,13 @@ if not st.session_state.get("autenticado", False):
 
 # La misma fuente de permisos que utilizaba el app.py previo.
 try:
-    _autorizadas = set(permisos.paginas_para(st.session_state.usuario, c))
+    c = cfg()
+    _autorizadas = set(permisos.paginas_para(st.session_state.usuario, c)) & set(PAGINAS_FUNCIONES)
 except Exception as exc:
     _error_amigable(exc, "los permisos de acceso")
     st.stop()
+
+_espacio_usuario()
 
 # Si el menú mantuvo su selección anterior, el atajo explícito prevalece
 # solo en esta ejecución, y solo cuando la ruta sigue autorizada.
@@ -453,9 +700,16 @@ try:
         st.warning("Esta sección no está disponible en esta versión.")
         _navegacion_agrupada(pagina, _autorizadas)
     else:
-        _portada(pagina)
-        _navegacion_agrupada(pagina, _autorizadas)
-        PAGINAS_FUNCIONES[pagina]()
+        _registrar_visita(pagina, _autorizadas)
+        if pagina == "Inicio":
+            st.title("Centro de gestión")
+        _barra_trabajo(pagina, _autorizadas)
+        if pagina == "Inicio":
+            _centro_gestion(_autorizadas)
+        else:
+            PAGINAS_FUNCIONES[pagina]()
+        if pagina != "Inicio":
+            _navegacion_agrupada(pagina, _autorizadas)
 except Exception as exc:
     _error_amigable(exc, "la carga de la pantalla")
 
