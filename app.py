@@ -1,8 +1,11 @@
 """Punto de entrada: precios, inventario y análisis.  Ejecutar con:  streamlit run app.py"""
 import hashlib
+import html
 import json
 import os
+import re
 import time
+import unicodedata
 
 import pandas as pd
 import streamlit as st
@@ -56,6 +59,13 @@ CSS = """
 [data-testid="stMain"] .stButton > button { min-height: 48px; border-radius: 10px; }
 [data-testid="stMain"] input { font-size: 20px; min-height: 52px; }
 [data-testid="stMain"] [data-testid="stPopover"] button { min-height: 48px; border-radius: 10px; }
+.etiqueta { background: #ffd93d; color: #151b2e; border-top: 10px solid #c41f2e; border-radius: 6px 6px 20px 20px; padding: 22px; margin-bottom: 8px; }
+.etiqueta h2 { color: #151b2e; font-size: 1.35rem; margin: 0; }
+.etiqueta .precio { font-size: clamp(3.8rem, 11vw, 7rem); font-weight: 800; line-height: 1.15; }
+.etiqueta small { font-size: .35em; margin-right: 8px; }
+[data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) { flex-wrap: nowrap; gap: 6px; }
+[data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) > div { min-width: 0; }
+@media (max-width: 640px) { [data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) button { padding: 0 4px; font-size: .8rem; } }
 </style>
 """
 
@@ -74,20 +84,10 @@ def pantalla_escaner():
             json.dump(datos, f, ensure_ascii=False)
         os.replace(ruta + ".tmp", ruta)
 
-    with st.expander("Lista de productos (Excel o CSV)", expanded=not datos["nombres"]):
-        archivo = st.file_uploader("Archivo con códigos y nombres", type=["xlsx", "csv"])
-        if archivo:
-            leer = pd.read_csv if archivo.name.lower().endswith(".csv") else pd.read_excel
-            tabla = leer(archivo, dtype=str).fillna("")
-            col_codigo = st.selectbox("Columna del código", tabla.columns)
-            col_nombre = st.selectbox("Columna del nombre", tabla.columns, index=min(1, len(tabla.columns) - 1))
-            if st.button("Usar esta lista"):
-                datos["nombres"] = {str(a).strip(): str(b) for a, b in zip(tabla[col_codigo], tabla[col_nombre])}
-                guardar()
-                st.rerun()
+    datos["nombres"] = {k: v[0] for k, v in leer_lista()["productos"].items()}
 
     with st.form("escaneo", clear_on_submit=True):
-        codigo = st.text_input("Código (escanea aquí)").strip()
+        codigo = st.text_input("Código (escanea aquí)").strip().upper()
         cantidad = st.number_input("Cantidad", min_value=1, value=1, step=1)
         enviado = st.form_submit_button("Agregar", type="primary", use_container_width=True)
     if enviado and codigo:
@@ -123,6 +123,114 @@ def pantalla_escaner():
         datos["hist"] = []
         guardar()
         st.rerun()
+
+
+def ruta_lista():
+    return os.path.join(BASE_DIR, "lista_" + hashlib.sha1(str(empresa_id()).encode()).hexdigest()[:16] + ".json")
+
+
+def leer_lista():
+    try:
+        with open(ruta_lista(), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"fecha": "", "productos": {}}
+
+
+def limpio(texto):
+    return "".join(x for x in unicodedata.normalize("NFD", texto.casefold()) if not unicodedata.combining(x))
+
+
+def a_precio(texto):
+    t = re.sub(r"[^0-9.,]", "", str(texto).replace("S/", ""))
+    t = t.replace(",", ".") if "." not in t else t.replace(",", "")
+    try:
+        return float(t)
+    except ValueError:
+        return 0.0
+
+
+def cargar_lista(abierto):
+    with st.expander("Actualizar lista de precios (Excel o CSV)", expanded=abierto):
+        archivo = st.file_uploader("Archivo con código, nombre y precio", type=["xlsx", "csv"])
+        if not archivo:
+            return
+        leer = pd.read_csv if archivo.name.lower().endswith(".csv") else pd.read_excel
+        tabla = leer(archivo, dtype=str).fillna("")
+        cols = list(tabla.columns)
+        elegir = lambda t, i: st.selectbox(t, cols, index=min(i, len(cols) - 1))
+        cod, nom, pre = elegir("Columna del código", 0), elegir("Columna del nombre", 1), elegir("Columna del precio", 2)
+        if st.button("Usar esta lista", type="primary"):
+            productos = {str(a).strip().upper(): [str(b).strip(), a_precio(p)]
+                         for a, b, p in zip(tabla[cod], tabla[nom], tabla[pre])
+                         if str(a).strip() and a_precio(p) > 0}
+            if not productos:
+                st.error("No encontré precios válidos. Revisa las columnas elegidas.")
+                return
+            with open(ruta_lista() + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"fecha": time.strftime("%d/%m/%Y"), "productos": productos}, f, ensure_ascii=False)
+            os.replace(ruta_lista() + ".tmp", ruta_lista())
+            st.session_state.aviso = f"{len(productos)} productos cargados. {len(tabla) - len(productos)} filas omitidas."
+            st.rerun()
+
+
+def pantalla_caja():
+    lista = leer_lista()
+    productos = lista["productos"]
+    puede_cargar = bool({"Importar datos", "Configuración"} & set(permitidas))
+    if "aviso" in st.session_state:
+        st.success(st.session_state.pop("aviso"))
+    if not productos:
+        st.info("Todavía no hay lista de precios. Un administrador debe cargarla.")
+        if puede_cargar:
+            cargar_lista(True)
+        return
+
+    with st.form("buscar", clear_on_submit=True):
+        texto = st.text_input("Escanea o escribe y pulsa Enter").strip()
+        if st.form_submit_button("Buscar", type="primary", use_container_width=True) and texto:
+            st.session_state.consulta = texto
+            st.session_state.pop("elegido", None)
+
+    consulta = st.session_state.get("consulta", "")
+    halladas = []
+    if consulta.upper() in productos:
+        halladas = [consulta.upper()]
+    elif consulta:
+        palabras = limpio(consulta).split()
+        halladas = [k for k, v in productos.items() if all(p in limpio(v[0] + " " + k) for p in palabras)]
+        if not halladas:
+            st.warning(f"Sin resultados para «{consulta}».")
+
+    coti = st.session_state.setdefault("coti", {})
+    elegido = st.session_state.get("elegido") or (halladas[0] if halladas else None)
+    izquierda, derecha = st.columns([3, 2])
+    if elegido in productos:
+        nombre, precio = productos[elegido]
+        with izquierda:
+            st.markdown(f'<div class="etiqueta"><h2>{html.escape(nombre)}</h2>'
+                        f'<div class="precio"><small>S/</small>{precio:,.2f}</div>'
+                        f'Código: {html.escape(elegido)}</div>', unsafe_allow_html=True)
+            if st.button("Sumar a la cotización", use_container_width=True):
+                coti[elegido] = coti.get(elegido, 0) + 1
+    with derecha:
+        if len(halladas) > 1:
+            for k in halladas[:6]:
+                st.button(f"{productos[k][0]}  |  S/ {productos[k][1]:,.2f}", key=f"p_{k}",
+                          on_click=st.session_state.update, kwargs={"elegido": k}, use_container_width=True)
+            if len(halladas) > 6:
+                st.caption(f"Hay {len(halladas)} resultados. Escribe algo más para afinar.")
+        validos = {k: n for k, n in coti.items() if k in productos}
+        if validos:
+            st.subheader("Cotización")
+            for k, n in validos.items():
+                st.write(f"{n} × {productos[k][0]}: S/ {n * productos[k][1]:,.2f}")
+            st.metric("Total", f"S/ {sum(n * productos[k][1] for k, n in validos.items()):,.2f}")
+            st.button("Nueva cotización", on_click=coti.clear, use_container_width=True)
+
+    st.caption(f"Precios de la lista cargada el {lista['fecha']}.")
+    if puede_cargar:
+        cargar_lista(False)
 
 
 def ir(ruta):
@@ -169,6 +277,8 @@ except Exception as exc:
 if not st.session_state.autenticado:
     # Cada inicio de sesión empieza en Precios.
     st.session_state.pagina = "Precios"
+    for _k in ("_inicio", "coti", "consulta", "elegido"):
+        st.session_state.pop(_k, None)
     try:
         pantalla_login()
     except Exception as exc:
@@ -202,13 +312,22 @@ if "Sesión" in permitidas:
     PAGINAS["Escáner"] = ("Escanear", pantalla_escaner)
     permitidas.append("Escáner")
 
+# La pantalla nueva usa el permiso de Precios; la original queda en Más opciones.
+if "Precios" in permitidas:
+    PAGINAS["Caja"] = ("Precios", pantalla_caja)
+    PAGINAS["Precios"] = ("Precios de la app", pantalla_precios)
+    permitidas.insert(0, "Caja")
+    if not st.session_state.get("_inicio") and leer_lista()["productos"]:
+        st.session_state.pagina = "Caja"
+    st.session_state["_inicio"] = True
+
 if permitidas and st.session_state.pagina not in permitidas:
     st.session_state.pagina = permitidas[0]
 
 st.markdown(CSS, unsafe_allow_html=True)
 
 # --- barra superior única ---
-rapidos = [r for r in ("Precios", "Escáner", "Sesión") if r in permitidas]
+rapidos = [r for r in ("Caja", "Escáner", "Sesión") if r in permitidas]
 resto = [r for r in permitidas if r not in rapidos]
 columnas = st.columns([2] * len(rapidos) + [1])
 for columna, ruta in zip(columnas, rapidos):
