@@ -88,6 +88,13 @@ CSS = """
 .etiqueta .precio { font-size: clamp(3.5rem, 10vw, 6rem); font-weight: 700; letter-spacing: -.04em; line-height: 1.15; }
 .etiqueta small { font-size: .35em; margin-right: 8px; }
 @media (max-width: 640px) { [data-testid="stMain"] [data-testid="stMainBlockContainer"] { padding: 3.5rem .8rem 1.5rem !important; } }
+.stApp [data-testid="stMain"] [data-testid="stMainBlockContainer"] { max-width: 100% !important; width: 100% !important; padding: 3.5rem 2.5rem 2rem !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stExpander"], .stApp [data-testid="stSidebar"] [data-testid="stExpander"] details, .stApp [data-testid="stSidebar"] [data-testid="stExpander"] summary { background: transparent !important; border: 0 !important; box-shadow: none !important; padding-left: 0 !important; padding-right: 0 !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stExpander"] summary { padding-left: 12px !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button > div { width: 100%; justify-content: flex-start !important; text-align: left; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button p { text-align: left; width: 100%; }
+.stApp .titulo { margin: 0 0 14px; }
+@media (max-width: 640px) { .stApp [data-testid="stMain"] [data-testid="stMainBlockContainer"] { padding: 3.5rem .8rem 1.5rem !important; } }
 </style>
 """
 
