@@ -60,40 +60,33 @@ PAGINAS = {**PRINCIPALES, **AJUSTES}
 
 CSS = """
 <style>
-[data-testid="stMainBlockContainer"] { padding-top: 3.5rem; max-width: 1040px; }
-[data-testid="stMain"] .stButton > button { min-height: 48px; border-radius: 10px; }
-[data-testid="stMain"] input { font-size: 20px; min-height: 52px; }
-[data-testid="stMain"] [data-testid="stPopover"] button { min-height: 48px; border-radius: 10px; }
-.etiqueta { background: #ffd93d; color: #151b2e; border-top: 10px solid #c41f2e; border-radius: 6px 6px 20px 20px; padding: 22px; margin-bottom: 8px; }
-.etiqueta h2 { color: #151b2e; font-size: 1.35rem; margin: 0; }
-.etiqueta .precio { font-size: clamp(3.8rem, 11vw, 7rem); font-weight: 800; line-height: 1.15; }
-.etiqueta small { font-size: .35em; margin-right: 8px; }
-[data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) { flex-wrap: nowrap; gap: 6px; }
-[data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) > div { min-width: 0; }
-@media (max-width: 640px) { [data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) button { padding: 0 4px; font-size: .8rem; } }
-.marca { display: flex; align-items: center; gap: 14px; background: #c41f2e; border-radius: 16px; padding: 10px; margin-bottom: 14px; }
-.marca img { height: 48px; width: 112px; object-fit: contain; background: #fff; border-radius: 10px; padding: 5px 10px; box-sizing: border-box; }
-.marca strong { display: block; color: #fff; font-size: 1.15rem; line-height: 1.3; }
-.marca span { display: block; color: #fff; font-size: .8rem; }
-.titulo { font-size: 1.35rem; font-weight: 800; margin: 14px 0 2px; }
-@media (max-width: 640px) { .marca img { height: 40px; width: 90px; } .marca strong { font-size: 1rem; } }
-.stApp { background: #f6f6f9; }
-[data-testid="stSidebar"] { background: #f6f6f9; }
-[data-testid="stSidebar"] .marca { flex-direction: column; text-align: center; background: transparent; }
-[data-testid="stSidebar"] .marca strong, [data-testid="stSidebar"] .marca span { color: #363949; }
-[data-testid="stSidebar"] .stButton > button { justify-content: flex-start; background: transparent !important; border: 0 !important; border-left: 5px solid transparent !important; border-radius: 0 12px 12px 0; box-shadow: none !important; color: #63677a !important; }
-[data-testid="stSidebar"] .stButton > button[kind="primary"] { background: #e3e6fb !important; border-left-color: #5563d6 !important; color: #3f4cbd !important; }
-[data-testid="stMain"] [data-testid="stForm"], [data-testid="stMain"] [data-testid="stMetric"], [data-testid="stMain"] [data-testid="stExpander"] details { background: #fff; border: 0; border-radius: 24px; box-shadow: 0 18px 36px rgba(132,139,200,.18); padding: 14px; }
-[data-testid="stMain"] .stButton > button[kind="primary"], [data-testid="stMain"] [data-testid="stFormSubmitButton"] button { background: #5563d6 !important; border-color: #5563d6 !important; color: #fff !important; border-radius: 14px; }
-.titulo { color: #363949; }
-[data-testid="stMain"] [data-testid="stMainBlockContainer"] { max-width: 1240px !important; padding: 3.5rem 2rem 2rem !important; }
+@import url('https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&display=swap');
+.stApp, .stApp input, .stApp button, .stApp button p, .stApp h1, .stApp h2, .stApp h3, .stApp label p { font-family: 'Geist', system-ui, sans-serif !important; }
+.stApp { background: #fafafa; }
+[data-testid="stMain"] [data-testid="stMainBlockContainer"] { max-width: 1200px !important; padding: 3.5rem 2rem 2rem !important; }
+.stApp [data-testid="stSidebar"] { background: #fff; border-right: 1px solid #eaeaea; }
 .stApp [data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding-top: 0; }
-.stApp [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: .2rem !important; }
-.stApp [data-testid="stSidebar"] [data-testid="stButton"] button { min-height: 40px !important; border: 0 !important; border-left: 5px solid transparent !important; background: transparent !important; box-shadow: none !important; justify-content: flex-start !important; }
-.stApp [data-testid="stSidebar"] [data-testid="stButton"] button * { color: #50546a !important; }
-.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #e3e6fb !important; border-left-color: #5563d6 !important; }
-.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #2f3aa8 !important; font-weight: 700 !important; }
-.stApp [data-testid="stSidebar"] .marca { padding: 0; margin-bottom: 8px; gap: 2px; }
+.stApp [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: .15rem !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button { min-height: 36px !important; border: 0 !important; border-radius: 6px !important; background: transparent !important; box-shadow: none !important; justify-content: flex-start !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button * { color: #555 !important; font-weight: 500 !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button:hover { background: #f5f5f5 !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #f0f0f0 !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #000 !important; font-weight: 600 !important; }
+.stApp [data-testid="stMain"] [data-testid="stButton"] button, .stApp [data-testid="stFormSubmitButton"] button { min-height: 42px; border-radius: 8px !important; border: 1px solid #eaeaea !important; background: #fff !important; box-shadow: none !important; }
+.stApp [data-testid="stMain"] [data-testid="stButton"] button *, .stApp [data-testid="stFormSubmitButton"] button * { color: #171717 !important; }
+.stApp [data-testid="stMain"] [data-testid="stButton"] button[kind="primary"], .stApp [data-testid="stFormSubmitButton"] button { background: #171717 !important; border-color: #171717 !important; }
+.stApp [data-testid="stMain"] [data-testid="stButton"] button[kind="primary"] *, .stApp [data-testid="stFormSubmitButton"] button * { color: #fff !important; }
+.stApp [data-testid="stForm"], .stApp [data-testid="stMetric"], .stApp [data-testid="stMain"] [data-testid="stExpander"] details { background: #fff; border: 1px solid #eaeaea !important; border-radius: 12px !important; box-shadow: none !important; padding: 16px; }
+.stApp [data-testid="stMain"] input { min-height: 46px; font-size: 17px; }
+.marca { display: flex; align-items: center; gap: 10px; padding-bottom: 12px; margin-bottom: 10px; border-bottom: 1px solid #eaeaea; }
+.marca img { width: 76px; height: 34px; object-fit: contain; }
+.marca strong { display: block; color: #171717; font-size: .9rem; line-height: 1.3; }
+.marca span { color: #666; font-size: .75rem; }
+.titulo { color: #171717; font-size: 1.6rem; font-weight: 700; letter-spacing: -.03em; padding-bottom: 12px; border-bottom: 1px solid #eaeaea; }
+.etiqueta { background: #fff; color: #171717; border: 1px solid #eaeaea; border-radius: 12px; padding: 24px; margin-bottom: 8px; }
+.etiqueta h2 { font-size: 1.2rem; margin: 0; }
+.etiqueta .precio { font-size: clamp(3.5rem, 10vw, 6rem); font-weight: 700; letter-spacing: -.04em; line-height: 1.15; }
+.etiqueta small { font-size: .35em; margin-right: 8px; }
 @media (max-width: 640px) { [data-testid="stMain"] [data-testid="stMainBlockContainer"] { padding: 3.5rem .8rem 1.5rem !important; } }
 </style>
 """
