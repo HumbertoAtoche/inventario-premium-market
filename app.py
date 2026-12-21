@@ -6,6 +6,7 @@ import json
 import mimetypes
 import os
 import re
+import sys
 import time
 import unicodedata
 
@@ -20,7 +21,7 @@ _icono = next((os.path.join(BASE_DIR, r) for r in (_est.favicon_ruta, _est.logo_
                if r and os.path.isfile(os.path.join(BASE_DIR, r))), "📦")
 try:
     st.set_page_config(page_title=f"{_est.app_titulo} | {_est.nombre}", page_icon=_icono,
-                       layout="wide", initial_sidebar_state="collapsed")
+                       layout="wide", initial_sidebar_state="auto")
 except Exception:
     pass
 
@@ -68,11 +69,21 @@ CSS = """
 [data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) { flex-wrap: nowrap; gap: 6px; }
 [data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) > div { min-width: 0; }
 @media (max-width: 640px) { [data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) button { padding: 0 4px; font-size: .8rem; } }
-.marca { display: flex; align-items: center; gap: 14px; background: #fff; border-bottom: 4px solid #c41f2e; border-radius: 14px; padding: 12px 18px; }
-.marca img { height: 56px; max-width: 150px; object-fit: contain; }
-.marca strong { display: block; color: #151b2e; font-size: 1.3rem; line-height: 1.25; }
-.marca span { color: #596075; font-size: .85rem; }
-@media (max-width: 640px) { .marca img { height: 42px; } .marca strong { font-size: 1.05rem; } }
+.marca { display: flex; align-items: center; gap: 14px; background: #c41f2e; border-radius: 16px; padding: 10px; margin-bottom: 14px; }
+.marca img { height: 48px; width: 112px; object-fit: contain; background: #fff; border-radius: 10px; padding: 5px 10px; box-sizing: border-box; }
+.marca strong { display: block; color: #fff; font-size: 1.15rem; line-height: 1.3; }
+.marca span { display: block; color: #fff; font-size: .8rem; }
+.titulo { font-size: 1.35rem; font-weight: 800; margin: 14px 0 2px; }
+@media (max-width: 640px) { .marca img { height: 40px; width: 90px; } .marca strong { font-size: 1rem; } }
+.stApp { background: #f6f6f9; }
+[data-testid="stSidebar"] { background: #f6f6f9; }
+[data-testid="stSidebar"] .marca { flex-direction: column; text-align: center; background: transparent; }
+[data-testid="stSidebar"] .marca strong, [data-testid="stSidebar"] .marca span { color: #363949; }
+[data-testid="stSidebar"] .stButton > button { justify-content: flex-start; background: transparent !important; border: 0 !important; border-left: 5px solid transparent !important; border-radius: 0 12px 12px 0; box-shadow: none !important; color: #63677a !important; }
+[data-testid="stSidebar"] .stButton > button[kind="primary"] { background: #e3e6fb !important; border-left-color: #5563d6 !important; color: #3f4cbd !important; }
+[data-testid="stMain"] [data-testid="stForm"], [data-testid="stMain"] [data-testid="stMetric"], [data-testid="stMain"] [data-testid="stExpander"] details { background: #fff; border: 0; border-radius: 24px; box-shadow: 0 18px 36px rgba(132,139,200,.18); padding: 14px; }
+[data-testid="stMain"] .stButton > button[kind="primary"], [data-testid="stMain"] [data-testid="stFormSubmitButton"] button { background: #5563d6 !important; border-color: #5563d6 !important; color: #fff !important; border-radius: 14px; }
+.titulo { color: #363949; }
 </style>
 """
 
@@ -240,6 +251,18 @@ def pantalla_caja():
         cargar_lista(False)
 
 
+def titulo_simple(titulo="", *args, **kwargs):
+    st.markdown(f'<div class="titulo">{html.escape(str(titulo))}</div>', unsafe_allow_html=True)
+
+
+for _pantalla in (pantalla_precios, pantalla_sesion, pantalla_inventario, pantalla_zonas, pantalla_resultados,
+                  pantalla_analisis, pantalla_importar, pantalla_configuracion, pantalla_admin,
+                  pantalla_seguridad_y_respaldo):
+    _modulo = sys.modules.get(_pantalla.__module__)
+    if _modulo is not None and hasattr(_modulo, "header"):
+        _modulo.header = titulo_simple
+
+
 def cabecera():
     """Logo y nombre de la empresa, tomados de la configuración original."""
     ruta = os.path.join(BASE_DIR, _est.logo_ruta) if _est.logo_ruta else ""
@@ -341,23 +364,17 @@ if permitidas and st.session_state.pagina not in permitidas:
 
 st.markdown(CSS, unsafe_allow_html=True)
 
-# --- barra superior única ---
-cabecera()
-rapidos = [r for r in ("Precios", "Escáner", "Sesión") if r in permitidas]
-resto = [r for r in permitidas if r not in rapidos]
-columnas = st.columns([2] * len(rapidos) + [1])
-for columna, ruta in zip(columnas, rapidos):
-    boton(ruta, columna, "barra")
-
-with columnas[-1]:
-    menu = getattr(st, "popover", st.expander)
-    with menu("Más opciones", use_container_width=True) if hasattr(st, "popover") else menu("Más opciones"):
-        st.caption(_est.nombre)
-        for ruta in resto:
-            boton(ruta, st, "menu")
-        if st.button("Cerrar sesión", key="salir", use_container_width=True):
-            _cerrar_sesion("cierre voluntario")
-            st.rerun()
+# --- menú lateral (en celular se abre con la flecha de arriba) ---
+with st.sidebar:
+    cabecera()
+    for ruta in [r for r in ("Precios", "Escáner", "Sesión") if r in permitidas]:
+        boton(ruta, st, "barra")
+    for ruta in [r for r in permitidas if r not in ("Precios", "Escáner", "Sesión")]:
+        boton(ruta, st, "menu")
+    st.divider()
+    if st.button("Cerrar sesión", key="salir", use_container_width=True):
+        _cerrar_sesion("cierre voluntario")
+        st.rerun()
 
 if not permitidas:
     st.warning("Tu usuario no tiene acceso a estas secciones. Pide el permiso al administrador.")
