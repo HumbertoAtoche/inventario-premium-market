@@ -1,7 +1,10 @@
 """Punto de entrada: precios, inventario y análisis.  Ejecutar con:  streamlit run app.py"""
+import hashlib
+import json
 import os
 import time
 
+import pandas as pd
 import streamlit as st
 
 from inventario.contexto import _estatica, BASE_DIR, backend, cfg, empresa_id, refrescar_conexion
@@ -12,7 +15,7 @@ _icono = next((os.path.join(BASE_DIR, r) for r in (_est.favicon_ruta, _est.logo_
                if r and os.path.isfile(os.path.join(BASE_DIR, r))), "📦")
 try:
     st.set_page_config(page_title=f"{_est.app_titulo} | {_est.nombre}", page_icon=_icono,
-                       layout="wide", initial_sidebar_state="auto")
+                       layout="wide", initial_sidebar_state="collapsed")
 except Exception:
     pass
 
@@ -26,7 +29,7 @@ from inventario.pantallas.importar import pantalla_importar
 from inventario.pantallas.precios import pantalla_precios
 from inventario.pantallas.resultados import pantalla_analisis, pantalla_resultados
 from inventario.pantallas.seguridad import pantalla_seguridad_y_respaldo
-from inventario.ui.componentes import footer, header, ui_pwa_inyectar
+from inventario.ui.componentes import header, ui_pwa_inyectar
 from inventario.ui.estilos import inyectar_estilos
 from inventario.utilidades import mostrar_error_google
 
@@ -49,11 +52,77 @@ PAGINAS = {**PRINCIPALES, **AJUSTES}
 
 CSS = """
 <style>
-[data-testid="stMainBlockContainer"] { padding-top: 3.5rem; max-width: 1200px; }
+[data-testid="stMainBlockContainer"] { padding-top: 3.5rem; max-width: 1040px; }
 [data-testid="stMain"] .stButton > button { min-height: 48px; border-radius: 10px; }
-[data-testid="stMain"] input { font-size: 17px; }
+[data-testid="stMain"] input { font-size: 20px; min-height: 52px; }
+[data-testid="stMain"] [data-testid="stPopover"] button { min-height: 48px; border-radius: 10px; }
 </style>
 """
+
+
+def pantalla_escaner():
+    """Conteo con lector. Se guarda en un archivo aparte; no toca el inventario de la app."""
+    clave = hashlib.sha1(f"{empresa_id()}|{st.session_state.usuario}".encode()).hexdigest()[:16]
+    ruta = os.path.join(BASE_DIR, f"escaner_{clave}.json")
+    datos = {"nombres": {}, "hist": []}
+    if os.path.isfile(ruta):
+        with open(ruta, encoding="utf-8") as f:
+            datos = json.load(f)
+
+    def guardar():
+        with open(ruta + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(datos, f, ensure_ascii=False)
+        os.replace(ruta + ".tmp", ruta)
+
+    with st.expander("Lista de productos (Excel o CSV)", expanded=not datos["nombres"]):
+        archivo = st.file_uploader("Archivo con códigos y nombres", type=["xlsx", "csv"])
+        if archivo:
+            leer = pd.read_csv if archivo.name.lower().endswith(".csv") else pd.read_excel
+            tabla = leer(archivo, dtype=str).fillna("")
+            col_codigo = st.selectbox("Columna del código", tabla.columns)
+            col_nombre = st.selectbox("Columna del nombre", tabla.columns, index=min(1, len(tabla.columns) - 1))
+            if st.button("Usar esta lista"):
+                datos["nombres"] = {str(a).strip(): str(b) for a, b in zip(tabla[col_codigo], tabla[col_nombre])}
+                guardar()
+                st.rerun()
+
+    with st.form("escaneo", clear_on_submit=True):
+        codigo = st.text_input("Código (escanea aquí)").strip()
+        cantidad = st.number_input("Cantidad", min_value=1, value=1, step=1)
+        enviado = st.form_submit_button("Agregar", type="primary", use_container_width=True)
+    if enviado and codigo:
+        datos["hist"].append([codigo, int(cantidad)])
+        guardar()
+
+    totales = {}
+    for cod, cant in datos["hist"]:
+        totales[cod] = totales.get(cod, 0) + cant
+    if not totales:
+        return
+
+    ultimo, cant = datos["hist"][-1]
+    nombre = datos["nombres"].get(ultimo)
+    mensaje = f"{nombre or ultimo}: +{cant} (total {totales[ultimo]})"
+    if datos["nombres"] and nombre is None:
+        st.error(f"Código no encontrado en la lista. {mensaje}")
+    else:
+        st.success(mensaje)
+    if st.button("Deshacer último"):
+        datos["hist"].pop()
+        guardar()
+        st.rerun()
+
+    filas = pd.DataFrame(
+        [(cod, datos["nombres"].get(cod, "NO ENCONTRADO" if datos["nombres"] else ""), total)
+         for cod, total in reversed(list(totales.items()))],
+        columns=["Código", "Producto", "Cantidad"])
+    st.dataframe(filas, hide_index=True, use_container_width=True)
+    st.download_button("Descargar conteo (CSV)", filas.to_csv(index=False).encode("utf-8-sig"),
+                       file_name="conteo.csv", mime="text/csv", use_container_width=True)
+    if st.checkbox("Quiero borrar este conteo") and st.button("Borrar conteo"):
+        datos["hist"] = []
+        guardar()
+        st.rerun()
 
 
 def ir(ruta):
@@ -128,41 +197,39 @@ except Exception as exc:
     mostrar_error_google(exc, "los permisos de acceso")
     st.stop()
 
+# El escáner usa el mismo permiso que el conteo.
+if "Sesión" in permitidas:
+    PAGINAS["Escáner"] = ("Escanear", pantalla_escaner)
+    permitidas.append("Escáner")
+
 if permitidas and st.session_state.pagina not in permitidas:
     st.session_state.pagina = permitidas[0]
 
 st.markdown(CSS, unsafe_allow_html=True)
 
-# --- menú lateral ---
-with st.sidebar:
-    st.subheader(_est.nombre)
-    for ruta in PRINCIPALES:
-        if ruta in permitidas:
+# --- barra superior única ---
+rapidos = [r for r in ("Precios", "Escáner", "Sesión") if r in permitidas]
+resto = [r for r in permitidas if r not in rapidos]
+columnas = st.columns([2] * len(rapidos) + [1])
+for columna, ruta in zip(columnas, rapidos):
+    boton(ruta, columna, "barra")
+
+with columnas[-1]:
+    menu = getattr(st, "popover", st.expander)
+    with menu("Más opciones", use_container_width=True) if hasattr(st, "popover") else menu("Más opciones"):
+        st.caption(_est.nombre)
+        for ruta in resto:
             boton(ruta, st, "menu")
-    ajustes = [r for r in AJUSTES if r in permitidas]
-    if ajustes:
-        with st.expander("Ajustes", expanded=st.session_state.pagina in ajustes):
-            for ruta in ajustes:
-                boton(ruta, st, "menu")
-    st.divider()
-    if st.button("Cerrar sesión", use_container_width=True):
-        _cerrar_sesion("cierre voluntario")
-        st.rerun()
+        if st.button("Cerrar sesión", key="salir", use_container_width=True):
+            _cerrar_sesion("cierre voluntario")
+            st.rerun()
 
 if not permitidas:
     st.warning("Tu usuario no tiene acceso a estas secciones. Pide el permiso al administrador.")
     st.stop()
-
-# --- accesos rápidos para la caja ---
-rapidos = [r for r in ("Precios", "Sesión") if r in permitidas]
-if rapidos:
-    with st.container():
-        for columna, ruta in zip(st.columns(len(rapidos)), rapidos):
-            boton(ruta, columna, "rapido")
 
 # --- pantalla actual ---
 try:
     PAGINAS[st.session_state.pagina][1]()
 except Exception as exc:
     mostrar_error_google(exc, "la carga de la pantalla")
-footer()
