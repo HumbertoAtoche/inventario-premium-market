@@ -1,7 +1,9 @@
 """Punto de entrada: precios, inventario y análisis.  Ejecutar con:  streamlit run app.py"""
+import base64
 import hashlib
 import html
 import json
+import mimetypes
 import os
 import re
 import time
@@ -66,6 +68,11 @@ CSS = """
 [data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) { flex-wrap: nowrap; gap: 6px; }
 [data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) > div { min-width: 0; }
 @media (max-width: 640px) { [data-testid="stHorizontalBlock"]:has([data-testid="stPopover"]) button { padding: 0 4px; font-size: .8rem; } }
+.marca { display: flex; align-items: center; gap: 14px; background: #fff; border-bottom: 4px solid #c41f2e; border-radius: 14px; padding: 12px 18px; }
+.marca img { height: 56px; max-width: 150px; object-fit: contain; }
+.marca strong { display: block; color: #151b2e; font-size: 1.3rem; line-height: 1.25; }
+.marca span { color: #596075; font-size: .85rem; }
+@media (max-width: 640px) { .marca img { height: 42px; } .marca strong { font-size: 1.05rem; } }
 </style>
 """
 
@@ -233,6 +240,18 @@ def pantalla_caja():
         cargar_lista(False)
 
 
+def cabecera():
+    """Logo y nombre de la empresa, tomados de la configuración original."""
+    ruta = os.path.join(BASE_DIR, _est.logo_ruta) if _est.logo_ruta else ""
+    logo = ""
+    if os.path.isfile(ruta):
+        tipo = mimetypes.guess_type(ruta)[0] or "image/png"
+        with open(ruta, "rb") as f:
+            logo = f'<img src="data:{tipo};base64,{base64.b64encode(f.read()).decode()}" alt="Logo">'
+    st.markdown(f'<div class="marca">{logo}<div><strong>{html.escape(_est.nombre)}</strong>'
+                f'<span>{html.escape(_est.app_titulo)}</span></div></div>', unsafe_allow_html=True)
+
+
 def ir(ruta):
     st.session_state.pagina = ruta
     st.session_state.gs_q = ""
@@ -312,14 +331,10 @@ if "Sesión" in permitidas:
     PAGINAS["Escáner"] = ("Escanear", pantalla_escaner)
     permitidas.append("Escáner")
 
-# La pantalla nueva usa el permiso de Precios; la original queda en Más opciones.
+# El cotizador usa el mismo permiso que Precios.
 if "Precios" in permitidas:
-    PAGINAS["Caja"] = ("Precios", pantalla_caja)
-    PAGINAS["Precios"] = ("Precios de la app", pantalla_precios)
-    permitidas.insert(0, "Caja")
-    if not st.session_state.get("_inicio") and leer_lista()["productos"]:
-        st.session_state.pagina = "Caja"
-    st.session_state["_inicio"] = True
+    PAGINAS["Caja"] = ("Cotizar con lista", pantalla_caja)
+    permitidas.append("Caja")
 
 if permitidas and st.session_state.pagina not in permitidas:
     st.session_state.pagina = permitidas[0]
@@ -327,7 +342,8 @@ if permitidas and st.session_state.pagina not in permitidas:
 st.markdown(CSS, unsafe_allow_html=True)
 
 # --- barra superior única ---
-rapidos = [r for r in ("Caja", "Escáner", "Sesión") if r in permitidas]
+cabecera()
+rapidos = [r for r in ("Precios", "Escáner", "Sesión") if r in permitidas]
 resto = [r for r in permitidas if r not in rapidos]
 columnas = st.columns([2] * len(rapidos) + [1])
 for columna, ruta in zip(columnas, rapidos):
