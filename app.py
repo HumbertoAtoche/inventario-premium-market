@@ -242,6 +242,98 @@ def pantalla_modificados():
                        use_container_width=True)
 
 
+def pdf_etiquetas(etiquetas, columnas, filas):
+    """etiquetas: lista de (nombre, precio, código, con_barras). Devuelve un PDF A4."""
+    from reportlab.graphics.barcode import code128
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.lib.utils import simpleSplit
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    from reportlab.pdfgen import canvas
+
+    salida = io.BytesIO()
+    pdf = canvas.Canvas(salida, pagesize=A4)
+    margen = 8 * mm
+    ancho, alto = (A4[0] - 2 * margen) / columnas, (A4[1] - 2 * margen) / filas
+    letra = 10 if columnas == 3 else 15
+    for i, (nombre, precio, codigo, barras) in enumerate(etiquetas):
+        pos = i % (columnas * filas)
+        if i and not pos:
+            pdf.showPage()
+        x = margen + (pos % columnas) * ancho
+        y = A4[1] - margen - (pos // columnas + 1) * alto
+        centro = x + ancho / 2
+        pdf.setLineWidth(0.5)
+        pdf.rect(x, y, ancho, alto)  # línea de corte
+        pdf.setFont("Helvetica-Bold", letra)
+        lineas = simpleSplit(nombre.upper(), "Helvetica-Bold", letra, ancho - 5 * mm)[:2]
+        for n, linea in enumerate(lineas):
+            pdf.drawCentredString(centro, y + alto - (n + 1) * letra * 1.15 - 1 * mm, linea)
+        texto = f"S/ {precio:,.2f}"
+        grande = letra * 3.2
+        grande *= min(1, (ancho - 6 * mm) / stringWidth(texto, "Helvetica-Bold", grande))
+        pdf.setFont("Helvetica-Bold", grande)
+        pdf.drawCentredString(centro, y + alto * (0.36 if barras else 0.22), texto)
+        if barras:
+            # Code 128 imprime el código exacto, sea de barras o SKU.
+            modulo = 0.33 * mm
+            dibujo = code128.Code128(codigo, barWidth=modulo, barHeight=alto * 0.17, quiet=0)
+            if dibujo.width > ancho - 8 * mm:
+                modulo *= (ancho - 8 * mm) / dibujo.width
+                dibujo = code128.Code128(codigo, barWidth=modulo, barHeight=alto * 0.17, quiet=0)
+            dibujo.drawOn(pdf, centro - dibujo.width / 2, y + 5 * mm)
+            pdf.setFont("Helvetica", 7)
+            pdf.drawCentredString(centro, y + 2 * mm, codigo)
+    pdf.save()
+    return salida.getvalue()
+
+
+def agregar_etiquetas(codigos):
+    actuales = st.session_state.get("etq", [])
+    st.session_state.etq = list(dict.fromkeys(actuales + codigos))
+
+
+def pantalla_etiquetas():
+    titulo_simple("Etiquetas de góndola")
+    lista = leer_lista()
+    productos = lista["productos"]
+    if not productos:
+        st.info("Primero sube el listado de productos en «Cotizar con lista».")
+        return
+    st.session_state.etq = [c for c in st.session_state.get("etq", []) if c in productos]
+    pendientes = [m["despues"]["codigo"] for m in lista.get("modificados", {}).values() if not m["hecho"]]
+    pendientes = [c for c in pendientes if c in productos]
+    categorias = {c: e.get("categoria", "") for c, e in lista.get("extras", {}).items()}
+    st.button(f"Agregar los modificados ({len(pendientes)})", on_click=agregar_etiquetas,
+              args=(pendientes,), disabled=not pendientes)
+    opciones = sorted({c for c in categorias.values() if c})
+    if opciones:
+        categoria = st.selectbox("Categoría", opciones)
+        st.button("Agregar toda la categoría", on_click=agregar_etiquetas,
+                  args=([k for k in productos if categorias.get(k) == categoria],))
+    elegidos = st.multiselect("Productos (escribe el nombre o código)", list(productos), key="etq",
+                              format_func=lambda k: f"{productos[k][0]} | {k}")
+    if not elegidos:
+        return
+    tamano = st.radio("Tamaño", ["Pequeña (24 por hoja)", "Grande (10 por hoja)"], horizontal=True)
+    tabla = st.data_editor(
+        pd.DataFrame([(productos[k][0], productos[k][1], 1, True) for k in elegidos],
+                     columns=["Producto", "Precio", "Copias", "Código de barras"]),
+        column_config={"Copias": st.column_config.NumberColumn(min_value=1, max_value=100, step=1, required=True)},
+        disabled=["Producto", "Precio"], hide_index=True, use_container_width=True,
+        key="tabla_etq_" + hashlib.sha1("|".join(elegidos).encode()).hexdigest()[:8])
+    etiquetas = [(productos[k][0], productos[k][1], k, bool(barras))
+                 for k, copias, barras in zip(elegidos, tabla["Copias"], tabla["Código de barras"])
+                 for _ in range(int(copias))]
+    try:
+        pdf = pdf_etiquetas(etiquetas, *((3, 8) if tamano.startswith("Peq") else (2, 5)))
+    except ImportError:
+        st.error("Falta instalar reportlab: agrégalo a requirements.txt.")
+        return
+    st.download_button(f"Descargar {len(etiquetas)} etiquetas (PDF)", pdf, file_name="etiquetas.pdf",
+                       mime="application/pdf", type="primary", use_container_width=True)
+
+
 def pantalla_escaner():
     """Conteo con lector. Se guarda en un archivo aparte; no toca el inventario de la app."""
     clave = hashlib.sha1(f"{empresa_id()}|{st.session_state.usuario}".encode()).hexdigest()[:16]
@@ -628,6 +720,8 @@ if "Sesión" in permitidas:
 if "Precios" in permitidas:
     PAGINAS["Caja"] = ("Cotizar con lista", pantalla_caja)
     permitidas.append("Caja")
+    PAGINAS["Etiquetas"] = ("Etiquetas", pantalla_etiquetas)
+    permitidas.append("Etiquetas")
 
 if permitidas and st.session_state.pagina not in permitidas:
     st.session_state.pagina = permitidas[0]
@@ -637,7 +731,7 @@ st.markdown(CSS, unsafe_allow_html=True)
 # --- menú lateral (en celular se abre con la flecha de arriba) ---
 with st.sidebar:
     cabecera()
-    principales = [r for r in ("Inicio", "Precios", "Escáner", "Modificados", "Sesión", "Inventario", "Zonas",
+    principales = [r for r in ("Inicio", "Precios", "Etiquetas", "Escáner", "Modificados", "Sesión", "Inventario", "Zonas",
                                "Resultados", "Análisis") if r in permitidas]
     for ruta in principales:
         boton(ruta, st, "menu")
