@@ -10,3 +10,4 @@ google-auth
 # Solo si usas PostgreSQL como almacenamiento (datos_backend: sql):
 # psycopg2-binary
 streamlit-qrcode-scanner
+reportlab
