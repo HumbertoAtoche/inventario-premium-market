@@ -242,8 +242,8 @@ def pantalla_modificados():
                        use_container_width=True)
 
 
-def pdf_etiquetas(etiquetas, columnas, filas):
-    """etiquetas: lista de (nombre, precio, código, con_barras). Devuelve un PDF A4."""
+def pdf_etiquetas(etiquetas):
+    """Etiquetas de 5 x 3 cm en A4. Recibe (nombre, precio, código, con_barras)."""
     from reportlab.graphics.barcode import code128
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
@@ -253,37 +253,35 @@ def pdf_etiquetas(etiquetas, columnas, filas):
 
     salida = io.BytesIO()
     pdf = canvas.Canvas(salida, pagesize=A4)
-    margen = 8 * mm
-    ancho, alto = (A4[0] - 2 * margen) / columnas, (A4[1] - 2 * margen) / filas
-    letra = 10 if columnas == 3 else 15
+    ancho, alto, columnas, filas = 50 * mm, 30 * mm, 4, 9
+    margen_x, margen_y = (A4[0] - columnas * ancho) / 2, (A4[1] - filas * alto) / 2
     for i, (nombre, precio, codigo, barras) in enumerate(etiquetas):
         pos = i % (columnas * filas)
         if i and not pos:
             pdf.showPage()
-        x = margen + (pos % columnas) * ancho
-        y = A4[1] - margen - (pos // columnas + 1) * alto
+        x = margen_x + (pos % columnas) * ancho
+        y = A4[1] - margen_y - (pos // columnas + 1) * alto
         centro = x + ancho / 2
-        pdf.setLineWidth(0.5)
+        pdf.setLineWidth(0.4)
         pdf.rect(x, y, ancho, alto)  # línea de corte
-        pdf.setFont("Helvetica-Bold", letra)
-        lineas = simpleSplit(nombre.upper(), "Helvetica-Bold", letra, ancho - 5 * mm)[:2]
-        for n, linea in enumerate(lineas):
-            pdf.drawCentredString(centro, y + alto - (n + 1) * letra * 1.15 - 1 * mm, linea)
+        pdf.setFont("Helvetica-Bold", 7.5)
+        for n, linea in enumerate(simpleSplit(nombre.upper(), "Helvetica-Bold", 7.5, ancho - 4 * mm)[:2]):
+            pdf.drawCentredString(centro, y + alto - 3.5 * mm - n * 3 * mm, linea)
         texto = f"S/ {precio:,.2f}"
-        grande = letra * 3.2
-        grande *= min(1, (ancho - 6 * mm) / stringWidth(texto, "Helvetica-Bold", grande))
+        grande = 23 if barras else 32
+        grande *= min(1, (ancho - 4 * mm) / stringWidth(texto, "Helvetica-Bold", grande))
         pdf.setFont("Helvetica-Bold", grande)
-        pdf.drawCentredString(centro, y + alto * (0.36 if barras else 0.22), texto)
+        pdf.drawCentredString(centro, y + (13 if barras else 8) * mm, texto)
         if barras:
             # Code 128 imprime el código exacto, sea de barras o SKU.
             modulo = 0.33 * mm
-            dibujo = code128.Code128(codigo, barWidth=modulo, barHeight=alto * 0.17, quiet=0)
-            if dibujo.width > ancho - 8 * mm:
-                modulo *= (ancho - 8 * mm) / dibujo.width
-                dibujo = code128.Code128(codigo, barWidth=modulo, barHeight=alto * 0.17, quiet=0)
-            dibujo.drawOn(pdf, centro - dibujo.width / 2, y + 5 * mm)
-            pdf.setFont("Helvetica", 7)
-            pdf.drawCentredString(centro, y + 2 * mm, codigo)
+            dibujo = code128.Code128(codigo, barWidth=modulo, barHeight=7 * mm, quiet=0)
+            if dibujo.width > ancho - 6 * mm:
+                modulo *= (ancho - 6 * mm) / dibujo.width
+                dibujo = code128.Code128(codigo, barWidth=modulo, barHeight=7 * mm, quiet=0)
+            dibujo.drawOn(pdf, centro - dibujo.width / 2, y + 4 * mm)
+            pdf.setFont("Helvetica", 6)
+            pdf.drawCentredString(centro, y + 1.5 * mm, codigo)
     pdf.save()
     return salida.getvalue()
 
@@ -311,9 +309,9 @@ def vista_etiqueta(nombre, precio, codigo):
                   'style="height:34px;max-width:100%">')
     except ImportError:
         pass  # el aviso de instalación aparece al generar el PDF
-    return ('<div style="background:#fff;color:#000;text-align:center;padding:8px;min-height:170px">'
-            f'<div style="font-weight:700;font-size:.85rem;min-height:2.6em">{html.escape(nombre.upper())}</div>'
-            f'<div style="font-weight:700;font-size:2.2rem">S/ {precio:,.2f}</div>'
+    return ('<div style="background:#fff;color:#000;text-align:center;padding:6px;aspect-ratio:5/3;max-width:300px;margin:auto;overflow:hidden">'
+            f'<div style="font-weight:700;font-size:.75rem;line-height:1.2;height:2.4em;overflow:hidden">{html.escape(nombre.upper())}</div>'
+            f'<div style="font-weight:700;font-size:1.8rem;line-height:1.2">S/ {precio:,.2f}</div>'
             f'{barras}<div style="font-size:.7rem">{html.escape(codigo)}</div></div>')
 
 
@@ -354,7 +352,7 @@ def pantalla_etiquetas():
         st.caption("Marca los productos que quieras imprimir.")
         return
     st.subheader(f"Para imprimir: {len(elegidos)}")
-    tamano = st.radio("Tamaño", ["Pequeña (24 por hoja)", "Grande (10 por hoja)"], horizontal=True)
+    st.caption("Tamaño de cada etiqueta: 5 cm de ancho x 3 cm de alto (36 por hoja A4).")
     tabla = st.data_editor(
         pd.DataFrame([(productos[k][0], productos[k][1], 1, True) for k in elegidos],
                      columns=["Producto", "Precio", "Copias", "Código de barras"]),
@@ -365,7 +363,7 @@ def pantalla_etiquetas():
                  for k, copias, barras in zip(elegidos, tabla["Copias"], tabla["Código de barras"])
                  for _ in range(int(copias))]
     try:
-        pdf = pdf_etiquetas(etiquetas, *((3, 8) if tamano.startswith("Peq") else (2, 5)))
+        pdf = pdf_etiquetas(etiquetas)
     except ImportError:
         st.error("Falta instalar reportlab: agrégalo a requirements.txt.")
         return
