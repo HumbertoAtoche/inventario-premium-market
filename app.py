@@ -111,6 +111,93 @@ def _cerrojo():
     return threading.Lock()
 
 
+def escribir_lista(lista):
+    with open(ruta_lista() + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(lista, f, ensure_ascii=False)
+    os.replace(ruta_lista() + ".tmp", ruta_lista())
+
+
+def codigo_actual(codigo, lista):
+    """Sigue los cambios de código para no perder lo ya contado."""
+    vistos = set()
+    while codigo not in lista["productos"] and codigo in lista.get("alias", {}) and codigo not in vistos:
+        vistos.add(codigo)
+        codigo = lista["alias"][codigo]
+    return codigo
+
+
+def guardar_producto(anterior, nuevo, nombre, precio, marca, categoria):
+    """Devuelve un mensaje de error, o None si se guardó."""
+    with _cerrojo():
+        lista = leer_lista()
+        productos = lista["productos"]
+        extras = lista.setdefault("extras", {})
+        if not nuevo or not nombre:
+            return "El código y el nombre son obligatorios."
+        if nuevo != anterior and nuevo in productos:
+            return f"El código {nuevo} ya pertenece a «{productos[nuevo][0]}»."
+        antes = {}
+        if anterior in productos:
+            e = extras.get(anterior, {})
+            antes = {"Código": anterior, "Nombre": productos[anterior][0], "Precio": productos[anterior][1],
+                     "Marca": e.get("marca", ""), "Categoría": e.get("categoria", "")}
+        ahora = {"Código": nuevo, "Nombre": nombre, "Precio": precio, "Marca": marca, "Categoría": categoria}
+        momento = time.strftime("%d/%m/%Y %H:%M")
+        lista.setdefault("cambios", []).extend(
+            {"Fecha": momento, "Usuario": str(st.session_state.usuario), "Producto": nombre,
+             "Campo": campo, "Antes": str(antes.get(campo, "")), "Después": str(valor)}
+            for campo, valor in ahora.items() if antes.get(campo, "") != valor)
+        if nuevo != anterior:
+            productos.pop(anterior, None)
+            extras.pop(anterior, None)
+            lista.setdefault("alias", {})[anterior] = nuevo
+        productos[nuevo] = [nombre, precio]
+        extras[nuevo] = {"marca": marca, "categoria": categoria}
+        escribir_lista(lista)
+
+
+def editor_producto(codigo):
+    lista = leer_lista()
+    existe = codigo in lista["productos"]
+    nombre, precio = lista["productos"].get(codigo, ["", 0.0])
+    extra = lista.get("extras", {}).get(codigo, {})
+    es_admin = bool({"Importar datos", "Configuración"} & set(permitidas))
+    # La versión en la clave refresca el formulario si el producto cambió.
+    version = hashlib.sha1(f"{codigo}|{nombre}|{precio}|{extra}".encode()).hexdigest()[:8]
+    with st.expander(f"Editar: {nombre}" if existe else f"Registrar el código {codigo}"):
+        with st.form(f"editar_{version}"):
+            n_nombre = st.text_input("Nombre y presentación (ej. Mazamorra 90 g)", nombre, key=f"n_{version}")
+            n_codigo = st.text_input("Código de barras", codigo, key=f"c_{version}")
+            n_marca = st.text_input("Marca", extra.get("marca", ""), key=f"m_{version}")
+            n_categoria = st.text_input("Categoría", extra.get("categoria", ""), key=f"t_{version}")
+            n_precio = st.number_input("Precio (S/)", min_value=0.0, value=float(precio), step=0.10,
+                                       format="%.2f", disabled=not es_admin, key=f"r_{version}",
+                                       help="Solo un administrador puede cambiar el precio.")
+            if st.form_submit_button("Guardar cambios", type="primary", use_container_width=True):
+                error = guardar_producto(codigo, n_codigo.strip().upper(), n_nombre.strip(),
+                                         round(n_precio, 2), n_marca.strip(), n_categoria.strip())
+                if error:
+                    st.error(error)
+                else:
+                    st.session_state.aviso_edicion = "Producto guardado."
+                    st.rerun()
+
+
+def descargas_productos():
+    lista = leer_lista()
+    if not lista.get("cambios"):
+        return
+    extras = lista.get("extras", {})
+    productos = pd.DataFrame(
+        [(k, v[0], v[1], extras.get(k, {}).get("marca", ""), extras.get(k, {}).get("categoria", ""))
+         for k, v in lista["productos"].items()],
+        columns=["Código", "Nombre", "Precio", "Marca", "Categoría"])
+    for titulo, tabla, archivo in (("Descargar productos actualizados", productos, "productos.csv"),
+                                   ("Descargar historial de cambios", pd.DataFrame(lista["cambios"]), "cambios.csv")):
+        st.download_button(titulo, tabla.to_csv(index=False).encode("utf-8-sig"),
+                           file_name=archivo, mime="text/csv", use_container_width=True)
+
+
 def pantalla_escaner():
     """Conteo con lector. Se guarda en un archivo aparte; no toca el inventario de la app."""
     clave = hashlib.sha1(f"{empresa_id()}|{st.session_state.usuario}".encode()).hexdigest()[:16]
@@ -131,7 +218,10 @@ def pantalla_escaner():
                 json.dump({"hist": hist}, f, ensure_ascii=False)
             os.replace(ruta + ".tmp", ruta)
 
-    nombres = {k: v[0] for k, v in leer_lista()["productos"].items()}
+    lista = leer_lista()
+    nombres = {k: v[0] for k, v in lista["productos"].items()}
+    if "aviso_edicion" in st.session_state:
+        st.success(st.session_state.pop("aviso_edicion"))
 
     with st.form("escaneo", clear_on_submit=True):
         codigo = st.text_input("Código (escanea aquí)").strip().upper()
@@ -140,12 +230,13 @@ def pantalla_escaner():
     if enviado and codigo:
         modificar(lambda h: h.append([codigo, int(cantidad)]))
 
-    hist = leer()
+    hist = [[codigo_actual(c, lista), n] for c, n in leer()]
 
     totales = {}
     for cod, cant in hist:
         totales[cod] = totales.get(cod, 0) + cant
     if not totales:
+        descargas_productos()
         return
 
     ultimo, cant = hist[-1]
@@ -159,6 +250,8 @@ def pantalla_escaner():
         modificar(lambda h: h and h.pop())
         st.rerun()
 
+    editor_producto(ultimo)
+
     filas = pd.DataFrame(
         [(cod, nombres.get(cod, "NO ENCONTRADO" if nombres else ""), total)
          for cod, total in reversed(list(totales.items()))],
@@ -166,6 +259,7 @@ def pantalla_escaner():
     st.dataframe(filas, hide_index=True, use_container_width=True)
     st.download_button("Descargar conteo (CSV)", filas.to_csv(index=False).encode("utf-8-sig"),
                        file_name="conteo.csv", mime="text/csv", use_container_width=True)
+    descargas_productos()
     if st.checkbox("Quiero borrar este conteo") and st.button("Borrar conteo"):
         modificar(lambda h: h.clear())
         st.rerun()
@@ -246,9 +340,10 @@ def cargar_lista(abierto):
                        + ", ".join(repetidos[:10]))
 
         if st.button("Usar esta lista", type="primary"):
-            with open(ruta_lista() + ".tmp", "w", encoding="utf-8") as f:
-                json.dump({"fecha": time.strftime("%d/%m/%Y"), "productos": productos}, f, ensure_ascii=False)
-            os.replace(ruta_lista() + ".tmp", ruta_lista())
+            with _cerrojo():
+                nueva = leer_lista()  # conserva historial, marcas y categorías
+                nueva.update(fecha=time.strftime("%d/%m/%Y"), productos=productos)
+                escribir_lista(nueva)
             st.session_state.aviso = f"{len(productos)} productos cargados."
             st.rerun()
 
