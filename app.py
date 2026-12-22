@@ -1,5 +1,6 @@
 """Punto de entrada: precios, inventario y análisis.  Ejecutar con:  streamlit run app.py"""
 import base64
+import datetime
 import hashlib
 import html
 import io
@@ -453,6 +454,149 @@ def pantalla_etiquetas():
                        mime="application/pdf", type="primary", use_container_width=True)
 
 
+PLANTILLA = [
+    "NOMBRE PRODUCTO*", "PRECIO DE VENTA*", "CÓDIGO DE BARRAS(1)", "PRECIO DE COMPRA", "ALMACEN(2)",
+    "CONTROL STOCK(3)", "CANTIDAD(4)", "SKU(5)", "UNIDAD MEDIDA(6)", "TIPO IMPUESTO(7)", "TIPO PRODUCTO(8)",
+    "CATEGORIA(9)", "FECHA VENCIMIENTO(9)", "GANANCIA DESEADA(10)", "COD. DIGEMID(11)",
+    "PRECIO EMPAQUE DIGEMID(12)", "UNIDAD MEDIDA-2(13)", "CANTIDAD-2(14)", "PRECIO DE VENTA-2(15)",
+    "UNIDAD MEDIDA-3(16)", "CANTIDAD-3(17)", "PRECIO DE VENTA-3(18)", "SUBCATEGORÍA(19)", "CÓDIGO SUNAT(20)",
+    "REFERENCIA(21)"]
+
+
+def resumir(entradas, lista):
+    """Une las lecturas: código -> [unidades buenas, unidades vencidas, vencimiento más próximo]."""
+    resumen = {}
+    for codigo, cantidad, *resto in entradas:
+        vencido, fecha, vencidas = resto + [False, "", 0][len(resto):]
+        r = resumen.setdefault(codigo_actual(codigo, lista), [0, 0, ""])
+        r[1 if vencido else 0] += cantidad
+        r[1] += vencidas
+        if fecha and not vencido:
+            r[2] = min(r[2] or fecha, fecha)
+    return resumen
+
+
+def archivos_conteo(lista):
+    rutas = [os.path.join(BASE_DIR, n) for n in lista.get("conteos", [])]
+    return [r for r in rutas if os.path.isfile(r)]
+
+
+def registrar_conteo(ruta):
+    with _cerrojo():
+        lista = leer_lista()
+        nombre = os.path.basename(ruta)
+        if nombre not in lista.setdefault("conteos", []):
+            lista["conteos"].append(nombre)
+            escribir_lista(lista)
+
+
+def reiniciar_inventario():
+    with _cerrojo():
+        for ruta in archivos_conteo(leer_lista()):
+            os.replace(ruta, f"{ruta}.{time.strftime('%Y%m%d%H%M%S')}.bak")
+    st.session_state.confirmar_cierre = False
+
+
+def excel(hojas):
+    salida = io.BytesIO()
+    with pd.ExcelWriter(salida, engine="openpyxl") as libro:
+        for nombre, tabla in hojas.items():
+            tabla.to_excel(libro, sheet_name=nombre, index=False)
+    return salida.getvalue()
+
+
+def pantalla_cierre():
+    titulo_simple("Cierre de inventario")
+    lista = leer_lista()
+    entradas = []
+    for ruta in archivos_conteo(lista):
+        with open(ruta, encoding="utf-8") as f:
+            entradas += json.load(f)["hist"]
+    conteo = resumir(entradas, lista)
+    if not conteo:
+        st.info("Todavía no hay productos contados en «Escanear».")
+        return
+    st.caption(f"Stock comparado con el listado subido el {lista['fecha']}. "
+               "Incluye los conteos de todos los usuarios.")
+    completo = st.checkbox("El inventario fue completo: lo no escaneado cuenta como faltante")
+    base = st.radio("Valorizar el desfase a", ["Precio de venta", "Precio de compra"], horizontal=True)
+    compensar = st.checkbox("Restar los sobrantes del desfase")
+
+    detalle, plantilla = [], []
+    codigos = list(conteo) + ([k for k in lista["productos"] if k not in conteo] if completo else [])
+    desconocidos = [k for k in conteo if k not in lista["productos"]]
+    for k in codigos:
+        if k not in lista["productos"]:
+            continue
+        nombre, venta = lista["productos"][k]
+        extra = lista.get("extras", {}).get(k, {})
+        fila = extra.get("fila", {})
+        buenos, vencidos, fecha = conteo.get(k, [0, 0, ""])
+        stock = pd.to_numeric(fila.get("STOCK"), errors="coerce")
+        stock = 0 if pd.isna(stock) else max(float(stock), 0)
+        compra = a_precio(fila.get("PRECIO COMPRA", ""))
+        precio = venta if base == "Precio de venta" else compra
+        # Lo vencido que se retiró no es faltante.
+        faltante = max(stock - buenos - vencidos, 0)
+        sobrante = max(buenos + vencidos - stock, 0)
+        detalle.append({"Código": k, "Producto": nombre, "Stock sistema": stock, "Contado": buenos,
+                        "Vencidos": vencidos, "Faltante": faltante, "Sobrante": sobrante,
+                        "Monto faltante": round(faltante * precio, 2), "Monto sobrante": round(sobrante * precio, 2),
+                        "Valor vencido": round(vencidos * precio, 2)})
+        if not fecha:
+            try:
+                fecha = datetime.datetime.strptime(fila.get("VENCIMIENTO", ""), "%d-%m-%Y").date().isoformat()
+            except ValueError:
+                fecha = ""
+        impuesto = fila.get("TIPO IMPUESTO", "").lower()
+        nueva = dict.fromkeys(PLANTILLA, "")
+        nueva.update({
+            "NOMBRE PRODUCTO*": nombre, "PRECIO DE VENTA*": venta,
+            "CÓDIGO DE BARRAS(1)": "" if k == extra.get("sku", "").upper() else k,
+            "PRECIO DE COMPRA": compra,
+            "CONTROL STOCK(3)": "no" if fila.get("CONTROL STOCK", "").lower() == "no" else "si",
+            "CANTIDAD(4)": int(buenos) if float(buenos).is_integer() else buenos,
+            "SKU(5)": extra.get("sku", ""),
+            "TIPO IMPUESTO(7)": next((n for t, n in (("exonerado", 20), ("inafecto", 30), ("gravado", 10))
+                                      if t in impuesto), ""),
+            "TIPO PRODUCTO(8)": 1, "CATEGORIA(9)": extra.get("categoria", ""),
+            "FECHA VENCIMIENTO(9)": fecha.replace("-", "/"), "SUBCATEGORÍA(19)": fila.get("SUBCATEGORÍA", "")})
+        plantilla.append(nueva)
+
+    tabla = pd.DataFrame(detalle)
+    if tabla.empty:
+        st.warning("Los códigos contados no están en la lista. Regístralos en «Escanear».")
+        return
+    faltante, sobrante = tabla["Monto faltante"].sum(), tabla["Monto sobrante"].sum()
+    desfase = max(faltante - sobrante, 0) if compensar else faltante
+    a, b, c = st.columns(3)
+    a.metric("Desfase a descontar", f"S/ {desfase:,.2f}")
+    b.metric("Vencidos (no se descuenta)", f"S/ {tabla['Valor vencido'].sum():,.2f}")
+    c.metric("Sobrantes", f"S/ {sobrante:,.2f}")
+    if desconocidos:
+        st.warning(f"{len(desconocidos)} códigos no están en la lista y no se incluyen: "
+                   + ", ".join(desconocidos[:10]))
+    sin_contar = len([k for k in lista["productos"] if k not in conteo])
+    if not completo and sin_contar:
+        st.warning(f"{sin_contar} productos no se han escaneado y no entran en este cálculo.")
+    st.dataframe(tabla, hide_index=True, use_container_width=True)
+
+    nombres = st.text_area("Trabajadores que asumen el desfase (uno por línea)", key="trabajadores")
+    trabajadores = [n.strip() for n in nombres.splitlines() if n.strip()]
+    reparto = pd.DataFrame({"Trabajador": trabajadores,
+                            "Descuento": round(desfase / len(trabajadores), 2) if trabajadores else []})
+    if trabajadores:
+        st.dataframe(reparto, hide_index=True, use_container_width=True)
+    st.download_button("Descargar reporte de desfase (Excel)", excel({"Detalle": tabla, "Descuento": reparto}),
+                       file_name="desfase.xlsx", use_container_width=True)
+    st.download_button("Descargar plantilla para el sistema (Excel)",
+                       excel({"Campos": pd.DataFrame(plantilla, columns=PLANTILLA)}),
+                       file_name="importar_productos.xlsx", type="primary", use_container_width=True)
+    st.divider()
+    confirmar = st.checkbox("Ya descargué el reporte y la plantilla", key="confirmar_cierre")
+    st.button("Empezar un inventario nuevo", on_click=reiniciar_inventario, disabled=not confirmar)
+
+
 def pantalla_escaner():
     """Conteo con lector. Se guarda en un archivo aparte; no toca el inventario de la app."""
     clave = hashlib.sha1(f"{empresa_id()}|{st.session_state.usuario}".encode()).hexdigest()[:16]
@@ -473,6 +617,8 @@ def pantalla_escaner():
                 json.dump({"hist": hist}, f, ensure_ascii=False)
             os.replace(ruta + ".tmp", ruta)
 
+    if os.path.isfile(ruta):
+        registrar_conteo(ruta)
     lista = leer_lista()
     nombres = {k: v[0] for k, v in lista["productos"].items()}
     if "aviso_edicion" in st.session_state:
@@ -480,22 +626,35 @@ def pantalla_escaner():
 
     with st.form("escaneo", clear_on_submit=True):
         codigo = st.text_input("Código (escanea aquí)").strip().upper()
-        cantidad = st.number_input("Cantidad", min_value=1, value=1, step=1)
+        cantidad = st.number_input("Cantidad total encontrada", min_value=1, value=1, step=1)
+        vencidas = st.number_input("De ellas, ¿cuántas están vencidas?", min_value=0, value=0, step=1)
+        vence = st.date_input("Vencimiento de las que se quedan (opcional)", value=None, format="DD/MM/YYYY",
+                              min_value=datetime.date(2020, 1, 1), max_value=datetime.date(2045, 12, 31))
         enviado = st.form_submit_button("Agregar", type="primary", use_container_width=True)
     if enviado and codigo:
-        modificar(lambda h: h.append([codigo, int(cantidad)]))
+        buenas = int(cantidad) - int(vencidas)
+        if buenas < 0:
+            st.error("Las vencidas no pueden ser más que el total. No se agregó.")
+        elif buenas and vence and vence < datetime.date.today():
+            st.error("Esa fecha ya pasó. Pon esas unidades como vencidas. No se agregó.")
+        else:
+            entrada = [codigo, buenas, False, vence.isoformat() if vence and buenas else "", int(vencidas)]
+            modificar(lambda h: h.append(entrada))
+            registrar_conteo(ruta)
 
-    hist = [[codigo_actual(c, lista), n] for c, n in leer()]
-
-    totales = {}
-    for cod, cant in hist:
-        totales[cod] = totales.get(cod, 0) + cant
+    hist = leer()
+    resumen = resumir(hist, lista)
+    totales = {c: r[0] for c, r in resumen.items()}
     if not totales:
         return
 
-    ultimo, cant = hist[-1]
+    ultimo, cant, *resto = hist[-1]
+    ultimo = codigo_actual(ultimo, lista)
+    vencido, _, retiradas = resto + [False, "", 0][len(resto):]
+    if vencido:  # lecturas guardadas con la versión anterior
+        cant, retiradas = 0, cant
     nombre = nombres.get(ultimo)
-    mensaje = f"{nombre or ultimo}: +{cant} (total {totales[ultimo]})"
+    mensaje = f"{nombre or ultimo}: +{cant} buenas, {retiradas} vencidas (total bueno {totales[ultimo]})"
     if nombres and nombre is None:
         st.error(f"Código no encontrado en la lista. {mensaje}")
     else:
@@ -510,10 +669,10 @@ def pantalla_escaner():
         e = lista.get("extras", {}).get(cod, {})
         stock = pd.to_numeric(e.get("fila", {}).get("STOCK"), errors="coerce")
         return (cod, e.get("sku", ""), nombres.get(cod, "NO ENCONTRADO" if nombres else ""), total,
-                stock, total - stock)
+                stock, resumen[cod][1], total + resumen[cod][1] - stock, "/".join(reversed(resumen[cod][2].split("-"))))
 
     filas = pd.DataFrame([fila(c, t) for c, t in reversed(list(totales.items()))],
-                         columns=["Código", "SKU", "Producto", "Cantidad", "Stock sistema", "Diferencia"])
+                         columns=["Código", "SKU", "Producto", "Cantidad", "Stock sistema", "Vencidos", "Diferencia", "Vence"])
     st.dataframe(filas, hide_index=True, use_container_width=True)
     st.download_button("Descargar conteo (CSV)", filas.to_csv(index=False).encode("utf-8-sig"),
                        file_name="conteo.csv", mime="text/csv", use_container_width=True)
@@ -787,7 +946,7 @@ def ir(ruta):
 
 GRUPOS = {
     "Tienda": ("Precios", "Caja", "Etiquetas", "Cambios"),
-    "Inventario": ("Escáner", "Sesión", "Inventario", "Zonas", "Modificados"),
+    "Inventario": ("Escáner", "Sesión", "Inventario", "Zonas", "Modificados", "Cierre"),
     "Reportes": ("Inicio", "Resultados", "Análisis"),
 }
 ICONOS = {
@@ -795,7 +954,7 @@ ICONOS = {
     "Cambios": "trending_up", "Escáner": "barcode_scanner", "Sesión": "add_box", "Inventario": "inventory_2",
     "Zonas": "grid_view", "Modificados": "edit_note", "Resultados": "fact_check", "Análisis": "bar_chart",
     "Importar datos": "upload_file", "Configuración": "settings", "Administración": "group",
-    "Seguridad y respaldos": "shield",
+    "Seguridad y respaldos": "shield", "Cierre": "task_alt",
 }
 
 
@@ -897,6 +1056,8 @@ if "Precios" in permitidas:
 if {"Importar datos", "Configuración"} & set(permitidas):
     PAGINAS["Cambios"] = ("Cambios de precio", pantalla_cambios)
     permitidas.append("Cambios")
+    PAGINAS["Cierre"] = ("Cierre de inventario", pantalla_cierre)
+    permitidas.append("Cierre")
 
 if permitidas and st.session_state.pagina not in permitidas:
     st.session_state.pagina = permitidas[0]
