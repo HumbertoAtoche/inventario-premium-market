@@ -90,18 +90,153 @@ CSS = """
 .etiqueta h2 { font-size: 1.2rem; margin: 0; }
 .etiqueta .precio { font-size: clamp(3.5rem, 10vw, 6rem); font-weight: 700; letter-spacing: -.04em; line-height: 1.15; }
 .etiqueta small { font-size: .35em; margin-right: 8px; }
+.premium-lecturas { display: grid; gap: 6px; }
+.premium-lectura {
+    display: flex; gap: 12px; align-items: center; justify-content: space-between;
+    background: #fff; border: 1px solid #eaeaea; border-radius: 10px; padding: 11px 12px;
+    color: #171717; min-width: 0;
+}
+.premium-lectura > div:first-child { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.premium-lectura strong { font-size: .87rem; font-weight: 600; }
+.premium-lectura span { display: block; color: #666; font-size: .75rem; overflow-wrap: anywhere; }
+.premium-unidades { text-align: right; min-width: 72px; color: #2e7d32; font-size: .76rem; }
+.premium-unidades b { font-size: 1.15rem; font-variant-numeric: tabular-nums; }
+.premium-unidades span { color: #a91b24; }
+
 .stApp [data-testid="stMain"] [data-testid="stMainBlockContainer"] { max-width: 100% !important; width: 100% !important; padding: 3.5rem 2.5rem 2rem !important; }
 .stApp [data-testid="stSidebar"] [data-testid="stExpander"], .stApp [data-testid="stSidebar"] [data-testid="stExpander"] details, .stApp [data-testid="stSidebar"] [data-testid="stExpander"] summary { background: transparent !important; border: 0 !important; box-shadow: none !important; padding-left: 0 !important; padding-right: 0 !important; }
 .stApp [data-testid="stSidebar"] [data-testid="stExpander"] summary { padding-left: 12px !important; }
 .stApp [data-testid="stSidebar"] [data-testid="stButton"] button > div { width: 100%; justify-content: flex-start !important; text-align: left; }
 .stApp [data-testid="stSidebar"] [data-testid="stButton"] button p { text-align: left; width: 100%; }
 .stApp .titulo { margin: 0 0 14px; }
-@media (max-width: 640px) { .stApp [data-testid="stMain"] [data-testid="stMainBlockContainer"] { padding: 3.5rem .8rem 1.5rem !important; } }
-[data-testid="stHorizontalBlock"]:has(.solo-movil) { display: none !important; }
-@media (max-width: 640px) {
-[data-testid="stHorizontalBlock"]:has(.solo-movil) { display: flex !important; flex-wrap: nowrap !important; gap: 8px; position: sticky; top: 3.75rem; z-index: 50; background: #fafafa; padding: 6px 0; }
-[data-testid="stHorizontalBlock"]:has(.solo-movil) > div { min-width: 0 !important; }
-[data-testid="stHorizontalBlock"]:has(.solo-movil) [data-testid="stElementContainer"]:has(.solo-movil) { display: none; }
+/* La navegación operativa queda oculta en escritorio. */
+.stApp :is(.st-key-premium_movil_nav, [data-testid="stVerticalBlockBorderWrapper"]:has(> .st-key-premium_movil_nav)) {
+    display: none !important;
+}
+@media (max-width: 767px) {
+    .stApp [data-testid="stMain"] [data-testid="stMainBlockContainer"] {
+        width: 100% !important;
+        max-width: 100% !important;
+        padding: 3.5rem 12px calc(24px + env(safe-area-inset-bottom, 0px)) !important;
+        box-sizing: border-box !important;
+    }
+    /* Los grupos de columnas se convierten en una sola pila, salvo los
+       accesos rápidos, para no comprimir formularios ni indicadores. */
+    .stApp [data-testid="stMain"] [data-testid="stHorizontalBlock"] {
+        display: flex !important;
+        flex-direction: column !important;
+        flex-wrap: nowrap !important;
+        gap: .65rem !important;
+        min-width: 0 !important;
+        max-width: 100% !important;
+    }
+    .stApp [data-testid="stMain"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+        width: 100% !important;
+        max-width: 100% !important;
+        min-width: 0 !important;
+        flex: 1 1 auto !important;
+    }
+    .stApp :is(.st-key-premium_movil_nav, [data-testid="stVerticalBlockBorderWrapper"]:has(> .st-key-premium_movil_nav)) {
+        display: flex !important;
+        flex-direction: column !important;
+        width: 100% !important;
+        min-width: 0 !important;
+    }
+    .stApp [data-testid="stMain"] :is(.st-key-premium_movil_nav, [data-testid="stVerticalBlockBorderWrapper"]:has(> .st-key-premium_movil_nav)) {
+        position: sticky;
+        top: 3.75rem;
+        z-index: 6;
+        background: #fafafa;
+        padding: 6px 0;
+    }
+    /* Si la clase de la clave está en el bloque interior, solo se fija el
+       envoltorio exterior para que la barra no tenga dos niveles sticky. */
+    .stApp [data-testid="stMain"] [data-testid="stVerticalBlockBorderWrapper"] > .st-key-premium_movil_nav {
+        position: static;
+        padding: 0;
+    }
+    .stApp .st-key-premium_movil_nav [data-testid="stHorizontalBlock"] {
+        flex-direction: row !important;
+        gap: 8px !important;
+    }
+    .stApp .st-key-premium_movil_nav [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+        width: 0 !important;
+        flex: 1 1 0 !important;
+    }
+    .stApp [data-testid="stMain"] :is([data-testid="stButton"], [data-testid="stFormSubmitButton"], [data-testid="stDownloadButton"]) {
+        width: 100% !important;
+        max-width: 100% !important;
+        min-width: 0 !important;
+    }
+    .stApp :is([data-testid="stMain"], [data-testid="stSidebar"]) :is([data-testid="stButton"], [data-testid="stFormSubmitButton"], [data-testid="stDownloadButton"]) button {
+        width: 100% !important;
+        min-height: 46px !important;
+        height: auto !important;
+        white-space: normal !important;
+        padding: 9px 12px !important;
+        touch-action: manipulation;
+    }
+    .stApp :is([data-testid="stMain"], [data-testid="stSidebar"]) button p {
+        white-space: normal !important;
+        overflow-wrap: anywhere;
+        line-height: 1.3;
+    }
+    .stApp [data-testid="stMain"] :is(input, textarea, [role="combobox"]) {
+        font-size: 16px !important;
+    }
+    .stApp [data-testid="stMain"] :is([data-baseweb="input"], [data-baseweb="select"]) {
+        min-height: 46px !important;
+        max-width: 100%;
+    }
+    .stApp [data-testid="stMain"] :is([data-testid="stCheckbox"], [data-testid="stRadio"], [data-testid="stToggle"]) label {
+        min-height: 44px;
+        display: flex;
+        align-items: center;
+        padding: 5px 0;
+    }
+    .stApp [data-testid="stMain"] [role="radiogroup"] {
+        flex-wrap: wrap;
+    }
+    .stApp [data-testid="stMain"] :is([data-testid="stForm"], [data-testid="stMetric"], [data-testid="stExpander"] details) {
+        padding: 12px;
+        min-width: 0;
+        box-sizing: border-box;
+    }
+    .stApp [data-testid="stMain"] :is([data-testid="stMetricLabel"], [data-testid="stMetricValue"]) * {
+        white-space: normal !important;
+        overflow-wrap: anywhere;
+    }
+    .stApp [data-testid="stMain"] [data-testid="stMetricValue"] {
+        font-size: clamp(1.35rem, 6vw, 2rem);
+    }
+    .stApp [data-testid="stMain"] :is([data-testid="stDataFrame"], [data-testid="stTable"], [data-testid="stPlotlyChart"], [data-testid="stElementContainer"]) {
+        min-width: 0;
+        max-width: 100%;
+    }
+    /* Las tablas nativas conservan su desplazamiento y sus columnas. */
+    .stApp [data-testid="stMain"] [data-testid="stTable"] {
+        overflow-x: auto;
+    }
+    .stApp [data-testid="stMain"] [data-testid="stText"] :is(pre, code, div) {
+        white-space: pre-wrap !important;
+        overflow-wrap: anywhere;
+    }
+    .stApp [data-testid="stSidebar"] {
+        max-width: min(88vw, 340px) !important;
+    }
+    .stApp [data-testid="stMain"] .titulo {
+        font-size: clamp(1.25rem, 5.5vw, 1.6rem);
+        overflow-wrap: anywhere;
+    }
+    .stApp [data-testid="stMain"] .etiqueta {
+        padding: 16px;
+        overflow-wrap: anywhere;
+    }
+    .stApp [data-testid="stMain"] .etiqueta .precio {
+        font-size: clamp(2.1rem, 10vw, 4.5rem);
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+    }
 }
 .stApp { --rojo: #d32630; --rojo-oscuro: #a91b24; --verde: #2e7d32; }
 .stApp [data-testid="stMain"] button[kind="primary"], .stApp [data-testid="stFormSubmitButton"] button { background: var(--rojo) !important; border-color: var(--rojo) !important; }
@@ -119,6 +254,14 @@ CSS = """
 .usuario { font-size: .85rem; color: #171717; padding: 0 12px 8px; }
 .usuario span { display: block; color: #666; font-size: .72rem; }
 .stApp [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] { margin-bottom: 0 !important; }
+.stApp [data-testid="stMain"] :is([data-testid="stButton"],[data-testid="stFormSubmitButton"],[data-testid="stDownloadButton"]) button:disabled {
+    background: #f2f2f2 !important;
+    border-color: #e3e3e3 !important;
+    cursor: not-allowed;
+}
+.stApp [data-testid="stMain"] :is([data-testid="stButton"],[data-testid="stFormSubmitButton"],[data-testid="stDownloadButton"]) button:disabled * {
+    color: #8a8a8a !important;
+}
 </style>
 """
 
@@ -309,7 +452,7 @@ CSS_PORTADA = """
     font-size: .78rem;
     padding: 2px 0;
 }
-@media (max-width: 640px) {
+@media (max-width: 767px) {
     .stApp:has(.premium-login-brand) [data-testid="stMainBlockContainer"] {
         padding: 3rem .8rem 1rem !important;
         justify-content: flex-start;
@@ -630,12 +773,14 @@ def pantalla_etiquetas():
     con_barras = st.checkbox("Incluir código de barras", value=True, key="etq_barras")
     todas = tuple((v[0], v[1], k, con_barras) for k, v in sorted(productos.items(), key=lambda x: x[1][0].casefold())
                   if v[1] > 0)
-    try:
-        st.download_button(f"Descargar TODAS las etiquetas ({len(todas)}, {math.ceil(len(todas) / 56)} hojas)",
-                           pdf_completo(todas), file_name="todas_las_etiquetas.pdf", mime="application/pdf",
-                           use_container_width=True)
-    except ImportError:
-        st.error("Falta instalar reportlab: agrégalo a requirements.txt.")
+    with st.expander(f"Todas las etiquetas ({len(todas)}, {math.ceil(len(todas) / 56)} hojas)"):
+        if st.checkbox("Preparar PDF completo", key="etq_pdf_completo", disabled=not todas):
+            try:
+                st.download_button("Descargar todas las etiquetas (PDF)", pdf_completo(todas),
+                                   file_name="todas_las_etiquetas.pdf", mime="application/pdf",
+                                   use_container_width=True)
+            except ImportError:
+                st.error("Falta instalar reportlab: agrégalo a requirements.txt.")
     pendientes = [m["despues"]["codigo"] for m in lista.get("modificados", {}).values() if not m["hecho"]]
     pendientes = [c for c in pendientes if c in productos]
     st.button(f"Agregar los modificados ({len(pendientes)})", on_click=agregar_etiquetas,
@@ -827,8 +972,23 @@ def pantalla_cierre():
     st.button("Empezar un inventario nuevo", on_click=reiniciar_inventario, disabled=not confirmar)
 
 
+def validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy):
+    """Devuelve una lectura válida o un mensaje de error, sin tocar el almacenamiento."""
+    codigo = str(codigo or "").strip().upper()
+    if not codigo:
+        return None, "Ingresa o escanea un código de barras."
+    cantidad, vencidas = int(cantidad), int(vencidas)
+    if cantidad < 1 or vencidas < 0 or vencidas > cantidad:
+        return None, "Las vencidas no pueden ser más que el total. No se agregó."
+    buenas = cantidad - vencidas
+    if buenas and vence and vence < hoy:
+        return None, "Esa fecha ya pasó. Pon esas unidades como vencidas. No se agregó."
+    return [codigo, buenas, False, vence.isoformat() if vence and buenas else "", vencidas], None
+
+
 def pantalla_escaner():
     """Conteo con lector. Se guarda en un archivo aparte; no toca el inventario de la app."""
+    titulo_simple("Escanear productos")
     clave = hashlib.sha1(f"{empresa_id()}|{st.session_state.usuario}".encode()).hexdigest()[:16]
     ruta = os.path.join(BASE_DIR, f"escaner_{clave}.json")
 
@@ -854,23 +1014,40 @@ def pantalla_escaner():
     if "aviso_edicion" in st.session_state:
         st.success(st.session_state.pop("aviso_edicion"))
 
-    with st.form("escaneo", clear_on_submit=True):
-        codigo = st.text_input("Código (escanea aquí)").strip().upper()
-        cantidad = st.number_input("Cantidad total encontrada", min_value=1, value=1, step=1)
-        vencidas = st.number_input("De ellas, ¿cuántas están vencidas?", min_value=0, value=0, step=1)
+    prefijo = f"esc_{clave}_"
+    campos = {"codigo": "", "cantidad": 1, "vencidas": 0, "vence": None}
+    # Restablecer únicamente después de guardar correctamente. Al fallar una
+    # validación los campos siguen llenos y se pueden corregir.
+    if st.session_state.pop(prefijo + "limpiar", False):
+        for campo, valor in campos.items():
+            st.session_state[prefijo + campo] = valor
+    for campo, valor in campos.items():
+        st.session_state.setdefault(prefijo + campo, valor)
+    if st.session_state.pop(prefijo + "guardado", False):
+        st.success("Conteo guardado.")
+    with st.form("escaneo", clear_on_submit=False):
+        codigo = st.text_input("Código de barras", placeholder="Escribe el código o usa tu lector",
+                               key=prefijo + "codigo")
+        cantidad = st.number_input("Cantidad total encontrada", min_value=1, step=1,
+                                   key=prefijo + "cantidad")
+        vencidas = st.number_input("De ellas, ¿cuántas están vencidas?", min_value=0, step=1,
+                                   key=prefijo + "vencidas")
         vence = st.date_input("Vencimiento de las que se quedan (opcional)", value=None, format="DD/MM/YYYY",
-                              min_value=datetime.date(2020, 1, 1), max_value=datetime.date(2045, 12, 31))
+                              min_value=datetime.date(2020, 1, 1), max_value=datetime.date(2045, 12, 31),
+                              key=prefijo + "vence")
         enviado = st.form_submit_button("Agregar", type="primary", use_container_width=True)
-    if enviado and codigo:
-        buenas = int(cantidad) - int(vencidas)
-        if buenas < 0:
-            st.error("Las vencidas no pueden ser más que el total. No se agregó.")
-        elif buenas and vence and vence < datetime.date.today():
-            st.error("Esa fecha ya pasó. Pon esas unidades como vencidas. No se agregó.")
+    if enviado:
+        entrada, error = validar_lectura_escaner(codigo, cantidad, vencidas, vence, datetime.date.today())
+        if error:
+            st.error(error)
         else:
-            entrada = [codigo, buenas, False, vence.isoformat() if vence and buenas else "", int(vencidas)]
             modificar(lambda h: h.append(entrada))
+            # La lectura ya quedó guardada; limpiar antes de registrar su ruta
+            # evita repetirla si la siguiente operación falla.
+            st.session_state[prefijo + "limpiar"] = True
+            st.session_state[prefijo + "guardado"] = True
             registrar_conteo(ruta)
+            st.rerun()
 
     hist = leer()
     resumen = resumir(hist, lista)
@@ -889,11 +1066,29 @@ def pantalla_escaner():
         st.error(f"Código no encontrado en la lista. {mensaje}")
     else:
         st.success(mensaje)
-    if st.button("Deshacer último"):
+    if st.button("Deshacer último", use_container_width=True):
         modificar(lambda h: h and h.pop())
         st.rerun()
 
     editor_producto(ultimo)
+
+    st.subheader("Últimos registros")
+    tarjetas = []
+    for lectura in reversed(hist[-5:]):
+        codigo_lectura, unidades, *datos = lectura
+        cod_actual = codigo_actual(codigo_lectura, lista)
+        es_vencida, _, retiradas = datos + [False, "", 0][len(datos):]
+        buenas, malas = (0, unidades) if es_vencida else (unidades, retiradas)
+        nombre_lectura = nombres.get(cod_actual) or cod_actual
+        tarjetas.append(
+            '<div class="premium-lectura">'
+            f'<div><strong>{html.escape(str(nombre_lectura))}</strong>'
+            f'<span>{html.escape(str(cod_actual))}</span></div>'
+            f'<div class="premium-unidades"><b>{int(buenas)}</b> buenas'
+            + (f'<span>{int(malas)} vencidas</span>' if malas else '')
+            + '</div></div>'
+        )
+    st.markdown('<div class="premium-lecturas">' + ''.join(tarjetas) + '</div>', unsafe_allow_html=True)
 
     def fila(cod, total):
         e = lista.get("extras", {}).get(cod, {})
@@ -1082,6 +1277,7 @@ def quitar(codigo):
 
 
 def pantalla_caja():
+    titulo_simple("Cotizar con lista")
     lista = leer_lista()
     productos = lista["productos"]
     puede_cargar = bool({"Importar datos", "Configuración"} & set(permitidas))
@@ -1240,6 +1436,11 @@ if not st.session_state.autenticado:
     st.session_state.pagina = "Precios"
     for _k in ("_inicio", "coti", "consulta", "elegido"):
         st.session_state.pop(_k, None)
+    # No dejar borradores del escáner al cerrar sesión; los conteos confirmados
+    # permanecen intactos en su almacenamiento original.
+    for _k in list(st.session_state.keys()):
+        if isinstance(_k, str) and re.fullmatch(r"esc_[0-9a-f]{16}_(codigo|cantidad|vencidas|vence|limpiar|guardado)", _k):
+            st.session_state.pop(_k, None)
     try:
         pantalla_login_premium()
     except Exception as exc:
@@ -1323,10 +1524,10 @@ if not permitidas:
 # --- accesos fijos, solo en celular ---
 movil = [r for r in ("Precios", "Sesión") if r in permitidas]
 if movil:
-    columnas = st.columns(len(movil))
-    columnas[0].markdown('<span class="solo-movil"></span>', unsafe_allow_html=True)
-    for columna, ruta in zip(columnas, movil):
-        boton(ruta, columna, "movil")
+    with st.container(key="premium_movil_nav"):
+        columnas = st.columns(len(movil))
+        for columna, ruta in zip(columnas, movil):
+            boton(ruta, columna, "movil")
 
 # --- pantalla actual ---
 try:
