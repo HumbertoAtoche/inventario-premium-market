@@ -4,6 +4,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -291,6 +292,62 @@ def agregar_etiquetas(codigos):
     st.session_state.etq = list(dict.fromkeys(actuales + codigos))
 
 
+def marcar_precios(claves):
+    with _cerrojo():
+        lista = leer_lista()
+        for clave in claves:
+            lista["precios"][clave]["hecho"] = True
+        escribir_lista(lista)
+
+
+def imprimir_cambiados(codigos):
+    st.session_state.etq = codigos
+    ir("Etiquetas")
+
+
+def pantalla_cambios():
+    titulo_simple("Cambios de precio")
+    lista = leer_lista()
+    pendientes = {k: m for k, m in lista.get("precios", {}).items() if not m["hecho"]}
+    if not pendientes:
+        st.info("No hay cambios pendientes. Aparecen al subir un listado con precios distintos al anterior.")
+        return
+    filas = []
+    for clave, m in pendientes.items():
+        (costo_antes, venta_antes), (costo, venta) = m["antes"], m["ahora"]
+        sugerido, aviso = None, "Revisar"
+        if venta <= costo:
+            aviso = "PIERDES O NO GANAS"
+        elif costo > costo_antes + 0.005 and venta <= venta_antes + 0.005:
+            aviso = "Subió el costo: revisa tu venta"
+        elif abs(venta - venta_antes) >= 0.005:
+            aviso = "Cambió la venta: imprime etiqueta"
+        if costo > costo_antes + 0.005 and costo_antes > 0:
+            # Mismo porcentaje de ganancia que antes, redondeado hacia arriba a 10 céntimos.
+            objetivo = math.ceil(round(costo * venta_antes / costo_antes * 10, 4)) / 10
+            sugerido = objetivo if objetivo > venta + 0.005 else None
+        filas.append({"clave": clave, "Aviso": aviso, "Producto": m["nombre"], "Costo antes": costo_antes,
+                      "Costo ahora": costo, "Venta antes": venta_antes, "Venta ahora": venta,
+                      "Ganancia": venta - costo, "Venta sugerida": sugerido, "Revisado": False})
+    tabla = pd.DataFrame(filas).sort_values("Ganancia").set_index("clave")
+    dinero = {c: st.column_config.NumberColumn(format="S/ %.2f")
+              for c in ("Costo antes", "Costo ahora", "Venta antes", "Venta ahora", "Ganancia", "Venta sugerida")}
+    editada = st.data_editor(tabla, column_config=dinero, disabled=[c for c in tabla.columns if c != "Revisado"],
+                             hide_index=True, use_container_width=True)
+    revisados = list(editada.index[editada["Revisado"]])
+    st.button(f"Marcar como revisados ({len(revisados)})", on_click=marcar_precios, args=(revisados,),
+              disabled=not revisados)
+    cambiados = [m["codigo"] for m in pendientes.values()
+                 if abs(m["ahora"][1] - m["antes"][1]) >= 0.005 and m["codigo"] in lista["productos"]]
+    st.button(f"Imprimir etiquetas de los que cambiaron de venta ({len(cambiados)})", type="primary",
+              on_click=imprimir_cambiados, args=(cambiados,), disabled=not cambiados)
+
+
+@st.cache_data(show_spinner="Preparando las etiquetas...", max_entries=4)
+def pdf_completo(etiquetas):
+    return pdf_etiquetas(etiquetas)
+
+
 def alternar_etiqueta(codigo):
     if st.session_state[f"ck_{codigo}"]:
         agregar_etiquetas([codigo])
@@ -323,6 +380,15 @@ def pantalla_etiquetas():
         st.info("Primero sube el listado de productos en «Cotizar con lista».")
         return
     st.session_state.etq = [c for c in st.session_state.get("etq", []) if c in productos]
+    con_barras = st.checkbox("Incluir código de barras", value=True, key="etq_barras")
+    todas = tuple((v[0], v[1], k, con_barras) for k, v in sorted(productos.items(), key=lambda x: x[1][0].casefold())
+                  if v[1] > 0)
+    try:
+        st.download_button(f"Descargar TODAS las etiquetas ({len(todas)}, {math.ceil(len(todas) / 56)} hojas)",
+                           pdf_completo(todas), file_name="todas_las_etiquetas.pdf", mime="application/pdf",
+                           use_container_width=True)
+    except ImportError:
+        st.error("Falta instalar reportlab: agrégalo a requirements.txt.")
     pendientes = [m["despues"]["codigo"] for m in lista.get("modificados", {}).values() if not m["hecho"]]
     pendientes = [c for c in pendientes if c in productos]
     st.button(f"Agregar los modificados ({len(pendientes)})", on_click=agregar_etiquetas,
@@ -501,10 +567,36 @@ def leer_sistema(tabla):
     return productos, extras
 
 
+def registrar_precios(lista, productos, extras):
+    """Anota los cambios de costo o de venta respecto al listado anterior."""
+    def precios(extra):
+        fila = extra.get("fila", {})
+        return a_precio(fila.get("PRECIO COMPRA", "")), a_precio(fila.get("PRECIO VENTA", ""))
+
+    previos = {e.get("sku") or k: precios(e) for k, e in lista.get("extras", {}).items() if e.get("fila")}
+    cambios = lista.setdefault("precios", {})
+    for codigo, extra in extras.items():
+        clave = extra.get("sku") or codigo
+        if clave not in previos:
+            continue
+        ahora, antes = precios(extra), previos[clave]
+        if all(abs(x - y) < 0.005 for x, y in zip(ahora, antes)):
+            continue
+        entrada = cambios.get(clave)
+        if entrada and not entrada["hecho"]:
+            antes = entrada["antes"]  # compara con lo último que se revisó
+        if all(abs(x - y) < 0.005 for x, y in zip(ahora, antes)):
+            cambios.pop(clave, None)
+            continue
+        cambios[clave] = {"codigo": codigo, "nombre": productos[codigo][0], "antes": list(antes),
+                          "ahora": list(ahora), "fecha": time.strftime("%d/%m/%Y"), "hecho": False}
+
+
 def aplicar_lista(productos, extras=None):
     """Guarda la lista nueva sin perder las modificaciones pendientes."""
     with _cerrojo():
         lista = leer_lista()
+        registrar_precios(lista, productos, extras or {})
         lista.update(fecha=time.strftime("%d/%m/%Y"), productos=productos, extras=extras or {})
         for clave, m in lista.get("modificados", {}).items():
             if m["hecho"]:
@@ -760,6 +852,11 @@ if "Precios" in permitidas:
     PAGINAS["Etiquetas"] = ("Etiquetas", pantalla_etiquetas)
     permitidas.append("Etiquetas")
 
+# Los costos solo los ve quien administra.
+if {"Importar datos", "Configuración"} & set(permitidas):
+    PAGINAS["Cambios"] = ("Cambios de precio", pantalla_cambios)
+    permitidas.append("Cambios")
+
 if permitidas and st.session_state.pagina not in permitidas:
     st.session_state.pagina = permitidas[0]
 
@@ -768,7 +865,7 @@ st.markdown(CSS, unsafe_allow_html=True)
 # --- menú lateral (en celular se abre con la flecha de arriba) ---
 with st.sidebar:
     cabecera()
-    principales = [r for r in ("Inicio", "Precios", "Etiquetas", "Escáner", "Modificados", "Sesión", "Inventario", "Zonas",
+    principales = [r for r in ("Inicio", "Precios", "Cambios", "Etiquetas", "Escáner", "Modificados", "Sesión", "Inventario", "Zonas",
                                "Resultados", "Análisis") if r in permitidas]
     for ruta in principales:
         boton(ruta, st, "menu")
