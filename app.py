@@ -293,6 +293,30 @@ def agregar_etiquetas(codigos):
     st.session_state.etq = list(dict.fromkeys(actuales + codigos))
 
 
+def alternar_etiqueta(codigo):
+    if st.session_state[f"ck_{codigo}"]:
+        agregar_etiquetas([codigo])
+    else:
+        st.session_state.etq = [c for c in st.session_state.etq if c != codigo]
+
+
+def vista_etiqueta(nombre, precio, codigo):
+    barras = ""
+    try:
+        from reportlab.graphics import renderSVG
+        from reportlab.graphics.barcode import createBarcodeDrawing
+        dibujo = createBarcodeDrawing("Code128", value=codigo, barHeight=30, barWidth=1, humanReadable=False)
+        svg = renderSVG.drawToString(dibujo).encode("utf-8")
+        barras = (f'<img src="data:image/svg+xml;base64,{base64.b64encode(svg).decode()}" '
+                  'style="height:34px;max-width:100%">')
+    except ImportError:
+        pass  # el aviso de instalación aparece al generar el PDF
+    return ('<div style="background:#fff;color:#000;text-align:center;padding:8px;min-height:170px">'
+            f'<div style="font-weight:700;font-size:.85rem;min-height:2.6em">{html.escape(nombre.upper())}</div>'
+            f'<div style="font-weight:700;font-size:2.2rem">S/ {precio:,.2f}</div>'
+            f'{barras}<div style="font-size:.7rem">{html.escape(codigo)}</div></div>')
+
+
 def pantalla_etiquetas():
     titulo_simple("Etiquetas de góndola")
     lista = leer_lista()
@@ -303,18 +327,33 @@ def pantalla_etiquetas():
     st.session_state.etq = [c for c in st.session_state.get("etq", []) if c in productos]
     pendientes = [m["despues"]["codigo"] for m in lista.get("modificados", {}).values() if not m["hecho"]]
     pendientes = [c for c in pendientes if c in productos]
-    categorias = {c: e.get("categoria", "") for c, e in lista.get("extras", {}).items()}
     st.button(f"Agregar los modificados ({len(pendientes)})", on_click=agregar_etiquetas,
               args=(pendientes,), disabled=not pendientes)
-    opciones = sorted({c for c in categorias.values() if c})
-    if opciones:
-        categoria = st.selectbox("Categoría", opciones)
-        st.button("Agregar toda la categoría", on_click=agregar_etiquetas,
-                  args=([k for k in productos if categorias.get(k) == categoria],))
-    elegidos = st.multiselect("Productos (escribe el nombre o código)", list(productos), key="etq",
-                              format_func=lambda k: f"{productos[k][0]} | {k}")
+    palabras = limpio(st.text_input("Buscar por nombre o código", key="etq_buscar")).split()
+    visibles = [k for k, v in productos.items()
+                if all(p in limpio(f"{v[0]} {k} {lista.get('extras', {}).get(k, {}).get('sku', '')}") for p in palabras)]
+    if not visibles:
+        st.warning("No hay productos con esa búsqueda.")
+    paginas = max(1, (len(visibles) + 11) // 12)
+    st.session_state.etq_pag = min(st.session_state.get("etq_pag", 1), paginas)
+    pagina = st.number_input(f"Página (de {paginas})", 1, paginas, key="etq_pag")
+    en_pagina = visibles[(pagina - 1) * 12:pagina * 12]
+    a, b = st.columns(2)
+    a.button("Marcar toda la página", on_click=agregar_etiquetas, args=(en_pagina,), use_container_width=True)
+    b.button("Quitar todas las marcas", on_click=st.session_state.update, kwargs={"etq": []},
+             use_container_width=True)
+    for inicio in range(0, len(en_pagina), 3):
+        for columna, k in zip(st.columns(3), en_pagina[inicio:inicio + 3]):
+            nombre, precio = productos[k]
+            with columna.container(border=True):
+                st.markdown(vista_etiqueta(nombre, precio, k), unsafe_allow_html=True)
+                st.session_state[f"ck_{k}"] = k in st.session_state.etq
+                st.checkbox("Imprimir", key=f"ck_{k}", on_change=alternar_etiqueta, args=(k,))
+    elegidos = st.session_state.etq
     if not elegidos:
+        st.caption("Marca los productos que quieras imprimir.")
         return
+    st.subheader(f"Para imprimir: {len(elegidos)}")
     tamano = st.radio("Tamaño", ["Pequeña (24 por hoja)", "Grande (10 por hoja)"], horizontal=True)
     tabla = st.data_editor(
         pd.DataFrame([(productos[k][0], productos[k][1], 1, True) for k in elegidos],
