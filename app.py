@@ -102,6 +102,22 @@ CSS = """
 [data-testid="stHorizontalBlock"]:has(.solo-movil) > div { min-width: 0 !important; }
 [data-testid="stHorizontalBlock"]:has(.solo-movil) [data-testid="stElementContainer"]:has(.solo-movil) { display: none; }
 }
+.stApp { --rojo: #d32630; --rojo-oscuro: #a91b24; --verde: #2e7d32; }
+.stApp [data-testid="stMain"] button[kind="primary"], .stApp [data-testid="stFormSubmitButton"] button { background: var(--rojo) !important; border-color: var(--rojo) !important; }
+.stApp [data-testid="stMain"] button[kind="primary"]:hover, .stApp [data-testid="stFormSubmitButton"] button:hover { background: var(--rojo-oscuro) !important; }
+.stApp [data-testid="stMain"] button[kind="primary"] *, .stApp [data-testid="stFormSubmitButton"] button * { color: #fff !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #fdecee !important; box-shadow: inset 3px 0 0 var(--rojo) !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: var(--rojo-oscuro) !important; }
+.stApp [data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]) { background: #e8f5e9; }
+.stApp [data-testid="stAlertContentSuccess"] * { color: #1b5e20 !important; }
+.stApp .titulo { border-bottom: 3px solid var(--rojo); }
+.stApp .marca { flex-direction: column; text-align: center; gap: 6px; border-bottom: 3px solid var(--verde); }
+.stApp .marca img { width: 160px; height: 64px; }
+.stApp .marca strong { font-size: 1.05rem; }
+.grupo { color: var(--verde); font-size: .72rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; padding: 14px 12px 4px; }
+.usuario { font-size: .85rem; color: #171717; padding: 0 12px 8px; }
+.usuario span { display: block; color: #666; font-size: .72rem; }
+.stApp [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] { margin-bottom: 0 !important; }
 </style>
 """
 
@@ -769,8 +785,33 @@ def ir(ruta):
     st.session_state.gs_q = ""
 
 
+GRUPOS = {
+    "Tienda": ("Precios", "Caja", "Etiquetas", "Cambios"),
+    "Inventario": ("Escáner", "Sesión", "Inventario", "Zonas", "Modificados"),
+    "Reportes": ("Inicio", "Resultados", "Análisis"),
+}
+ICONOS = {
+    "Inicio": "dashboard", "Precios": "sell", "Caja": "request_quote", "Etiquetas": "label",
+    "Cambios": "trending_up", "Escáner": "barcode_scanner", "Sesión": "add_box", "Inventario": "inventory_2",
+    "Zonas": "grid_view", "Modificados": "edit_note", "Resultados": "fact_check", "Análisis": "bar_chart",
+    "Importar datos": "upload_file", "Configuración": "settings", "Administración": "group",
+    "Seguridad y respaldos": "shield",
+}
+
+
+def datos_usuario():
+    usuario = st.session_state.usuario
+    if isinstance(usuario, dict):
+        usuario = usuario.get("nombre") or usuario.get("usuario") or ""
+    sucursal = st.session_state.get("sucursal")
+    detalle = sucursal if isinstance(sucursal, str) else "Usuario conectado"
+    st.markdown(f'<div class="usuario"><strong>{html.escape(str(usuario))}</strong>'
+                f'<span>{html.escape(detalle)}</span></div>', unsafe_allow_html=True)
+
+
 def boton(ruta, donde, clave):
     donde.button(PAGINAS[ruta][0], key=f"{clave}_{ruta}", use_container_width=True,
+                 icon=f":material/{ICONOS.get(ruta, 'chevron_right')}:",
                  type="primary" if st.session_state.pagina == ruta else "secondary",
                  on_click=ir, args=(ruta,))
 
@@ -865,17 +906,22 @@ st.markdown(CSS, unsafe_allow_html=True)
 # --- menú lateral (en celular se abre con la flecha de arriba) ---
 with st.sidebar:
     cabecera()
-    principales = [r for r in ("Inicio", "Precios", "Cambios", "Etiquetas", "Escáner", "Modificados", "Sesión", "Inventario", "Zonas",
-                               "Resultados", "Análisis") if r in permitidas]
-    for ruta in principales:
-        boton(ruta, st, "menu")
+    principales = []
+    for grupo, rutas in GRUPOS.items():
+        visibles = [r for r in rutas if r in permitidas]
+        if visibles:
+            st.markdown(f'<div class="grupo">{grupo}</div>', unsafe_allow_html=True)
+            for ruta in visibles:
+                boton(ruta, st, "menu")
+            principales += visibles
     ajustes = [r for r in permitidas if r not in principales]
     if ajustes:
         with st.expander("Ajustes", expanded=st.session_state.pagina in ajustes):
             for ruta in ajustes:
                 boton(ruta, st, "menu")
     st.divider()
-    if st.button("Cerrar sesión", key="salir", use_container_width=True):
+    datos_usuario()
+    if st.button("Cerrar sesión", key="salir", icon=":material/logout:", use_container_width=True):
         _cerrar_sesion("cierre voluntario")
         st.rerun()
 
