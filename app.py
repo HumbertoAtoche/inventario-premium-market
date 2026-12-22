@@ -371,12 +371,13 @@ def pantalla_precios_cuadros():
     if not productos:
         pantalla_precios()
         return
-    modo = st.radio("Modo", ["Buscar", "Escanear con cámara"], horizontal=True, label_visibility="collapsed")
-    if modo != "Buscar":
+    titulo_simple("Consulta de precios")
+    buscar, camara = st.columns([4, 1], vertical_alignment="bottom")
+    if camara.toggle("Usar cámara", key="precio_camara"):
         pantalla_precios()
         return
-    titulo_simple("Consulta de precios")
-    consulta = st.text_input("Escanea o escribe el nombre o código y pulsa Enter").strip()
+    consulta = buscar.text_input("Buscar", placeholder="Escanea o escribe nombre o código",
+                                 label_visibility="collapsed").strip()
     exacto = codigo_actual(consulta.upper(), lista)
     palabras = limpio(consulta).split()
     halladas = [exacto] if exacto in productos else sorted(
@@ -387,22 +388,27 @@ def pantalla_precios_cuadros():
         st.warning("No hay productos con esa búsqueda.")
         return
     paginas = (len(halladas) + 23) // 24
-    st.session_state.precio_pag = min(st.session_state.get("precio_pag", 1), paginas)
-    pagina = st.number_input(f"Página (de {paginas}) · {len(halladas)} productos", 1, paginas, key="precio_pag")
+    pagina = st.session_state.precio_pag = min(st.session_state.get("precio_pag", 1), paginas)
     cuadros = []
     for k in halladas[(pagina - 1) * 24:pagina * 24]:
         nombre, precio = productos[k]
         extra = extras.get(k, {})
         stock = extra.get("fila", {}).get("STOCK", "")
-        detalle = html.escape(extra.get("sku") or k) + (f" · Stock: {html.escape(stock)}" if stock else "")
-        cuadros.append('<div style="background:#fff;border:1px solid #eaeaea;border-radius:10px;padding:12px;'
-                       'display:flex;flex-direction:column;justify-content:space-between;gap:6px">'
-                       f'<div style="font-weight:600;font-size:.9rem;color:#171717">{html.escape(nombre)}</div>'
-                       f'<div style="font-weight:700;font-size:1.6rem;color:#d32630">S/ {precio:,.2f}</div>'
-                       f'<div style="font-size:.75rem;color:#666">{detalle}</div></div>')
-    st.markdown('<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px">'
-                + "".join(cuadros) + "</div>", unsafe_allow_html=True)
-    st.caption(f"Precios del listado subido el {lista['fecha']}.")
+        cuadros.append(f'<div class="pc"><div class="pc-n">{html.escape(nombre)}</div>'
+                       f'<div><div class="pc-p"><small>S/</small>{precio:,.2f}</div>'
+                       f'<div class="pc-d"><span>{html.escape(extra.get("sku") or k)}</span>'
+                       f'<span>{"Stock " + html.escape(stock) if stock else ""}</span></div></div></div>')
+    st.markdown("""<style>
+.pc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; margin-top: 6px; }
+.pc { background: #fff; border: 1px solid #ececec; border-radius: 8px; padding: 16px 16px 12px; display: flex; flex-direction: column; justify-content: space-between; gap: 14px; }
+.pc-n { font-size: .85rem; font-weight: 500; line-height: 1.4; color: #444; height: 2.8em; overflow: hidden; }
+.pc-p { font-size: 1.5rem; font-weight: 600; color: #171717; letter-spacing: -.02em; }
+.pc-p small { font-size: .8rem; font-weight: 500; color: #888; margin-right: 4px; }
+.pc-d { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid #f0f0f0; margin-top: 8px; padding-top: 8px; font-size: .68rem; color: #999; }
+</style>""" + '<div class="pc-grid">' + "".join(cuadros) + "</div>", unsafe_allow_html=True)
+    info, control = st.columns([4, 1], vertical_alignment="center")
+    info.caption(f"{len(halladas)} productos · página {pagina} de {paginas} · listado del {lista['fecha']}")
+    control.number_input("Página", 1, paginas, key="precio_pag", label_visibility="collapsed")
 
 
 def alternar_etiqueta(codigo):
