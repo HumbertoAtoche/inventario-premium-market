@@ -383,9 +383,18 @@ def aplicar_lista(productos, extras=None):
             d = m["despues"]
             actual = next((k for k, e in lista["extras"].items() if e.get("sku") == clave), None)
             actual = actual or next((k for k in (d["codigo"], m["antes"].get("codigo")) if k in productos), None)
-            if actual and datos_producto(actual, lista) == d:
-                m["hecho"] = True  # el sistema ya trae el cambio
-                continue
+            if actual:
+                nuevo = datos_producto(actual, lista)
+                if not m["antes"]:
+                    m["hecho"] = True  # el producto nuevo ya está en el sistema
+                    continue
+                # Solo se conserva lo que se editó aquí; el resto viene del listado nuevo.
+                editados = [c for c in d if d[c] != m["antes"][c]]
+                if all(nuevo[c] == d[c] for c in editados):
+                    m["hecho"] = True  # el sistema ya trae el cambio
+                    continue
+                m["antes"] = nuevo
+                d = m["despues"] = {**nuevo, **{c: d[c] for c in editados}}
             extra = lista["extras"].pop(actual, {"id": clave})
             productos.pop(actual, None)
             productos[d["codigo"]] = [d["nombre"], d["precio"]]
