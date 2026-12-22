@@ -2,11 +2,13 @@
 import base64
 import hashlib
 import html
+import io
 import json
 import mimetypes
 import os
 import re
 import sys
+import threading
 import time
 import unicodedata
 
@@ -63,7 +65,6 @@ CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&display=swap');
 .stApp, .stApp input, .stApp button, .stApp button p, .stApp h1, .stApp h2, .stApp h3, .stApp label p { font-family: 'Geist', system-ui, sans-serif !important; }
 .stApp { background: #fafafa; }
-[data-testid="stMain"] [data-testid="stMainBlockContainer"] { max-width: 1200px !important; padding: 3.5rem 2rem 2rem !important; }
 .stApp [data-testid="stSidebar"] { background: #fff; border-right: 1px solid #eaeaea; }
 .stApp [data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding-top: 0; }
 .stApp [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: .15rem !important; }
@@ -87,7 +88,6 @@ CSS = """
 .etiqueta h2 { font-size: 1.2rem; margin: 0; }
 .etiqueta .precio { font-size: clamp(3.5rem, 10vw, 6rem); font-weight: 700; letter-spacing: -.04em; line-height: 1.15; }
 .etiqueta small { font-size: .35em; margin-right: 8px; }
-@media (max-width: 640px) { [data-testid="stMain"] [data-testid="stMainBlockContainer"] { padding: 3.5rem .8rem 1.5rem !important; } }
 .stApp [data-testid="stMain"] [data-testid="stMainBlockContainer"] { max-width: 100% !important; width: 100% !important; padding: 3.5rem 2.5rem 2rem !important; }
 .stApp [data-testid="stSidebar"] [data-testid="stExpander"], .stApp [data-testid="stSidebar"] [data-testid="stExpander"] details, .stApp [data-testid="stSidebar"] [data-testid="stExpander"] summary { background: transparent !important; border: 0 !important; box-shadow: none !important; padding-left: 0 !important; padding-right: 0 !important; }
 .stApp [data-testid="stSidebar"] [data-testid="stExpander"] summary { padding-left: 12px !important; }
@@ -105,58 +105,69 @@ CSS = """
 """
 
 
+@st.cache_resource
+def _cerrojo():
+    """Un solo candado compartido por todas las sesiones del servidor."""
+    return threading.Lock()
+
+
 def pantalla_escaner():
     """Conteo con lector. Se guarda en un archivo aparte; no toca el inventario de la app."""
     clave = hashlib.sha1(f"{empresa_id()}|{st.session_state.usuario}".encode()).hexdigest()[:16]
     ruta = os.path.join(BASE_DIR, f"escaner_{clave}.json")
-    datos = {"nombres": {}, "hist": []}
-    if os.path.isfile(ruta):
+
+    def leer():
+        if not os.path.isfile(ruta):
+            return []
         with open(ruta, encoding="utf-8") as f:
-            datos = json.load(f)
+            return json.load(f)["hist"]
 
-    def guardar():
-        with open(ruta + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(datos, f, ensure_ascii=False)
-        os.replace(ruta + ".tmp", ruta)
+    def modificar(cambio):
+        # Releer antes de escribir evita pisar lecturas hechas desde otro dispositivo.
+        with _cerrojo():
+            hist = leer()
+            cambio(hist)
+            with open(ruta + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"hist": hist}, f, ensure_ascii=False)
+            os.replace(ruta + ".tmp", ruta)
 
-    datos["nombres"] = {k: v[0] for k, v in leer_lista()["productos"].items()}
+    nombres = {k: v[0] for k, v in leer_lista()["productos"].items()}
 
     with st.form("escaneo", clear_on_submit=True):
         codigo = st.text_input("Código (escanea aquí)").strip().upper()
         cantidad = st.number_input("Cantidad", min_value=1, value=1, step=1)
         enviado = st.form_submit_button("Agregar", type="primary", use_container_width=True)
     if enviado and codigo:
-        datos["hist"].append([codigo, int(cantidad)])
-        guardar()
+        modificar(lambda h: h.append([codigo, int(cantidad)]))
+
+    hist = leer()
 
     totales = {}
-    for cod, cant in datos["hist"]:
+    for cod, cant in hist:
         totales[cod] = totales.get(cod, 0) + cant
     if not totales:
         return
 
-    ultimo, cant = datos["hist"][-1]
-    nombre = datos["nombres"].get(ultimo)
+    ultimo, cant = hist[-1]
+    nombre = nombres.get(ultimo)
     mensaje = f"{nombre or ultimo}: +{cant} (total {totales[ultimo]})"
-    if datos["nombres"] and nombre is None:
+    if nombres and nombre is None:
         st.error(f"Código no encontrado en la lista. {mensaje}")
     else:
         st.success(mensaje)
     if st.button("Deshacer último"):
-        datos["hist"].pop()
-        guardar()
+        modificar(lambda h: h and h.pop())
         st.rerun()
 
     filas = pd.DataFrame(
-        [(cod, datos["nombres"].get(cod, "NO ENCONTRADO" if datos["nombres"] else ""), total)
+        [(cod, nombres.get(cod, "NO ENCONTRADO" if nombres else ""), total)
          for cod, total in reversed(list(totales.items()))],
         columns=["Código", "Producto", "Cantidad"])
     st.dataframe(filas, hide_index=True, use_container_width=True)
     st.download_button("Descargar conteo (CSV)", filas.to_csv(index=False).encode("utf-8-sig"),
                        file_name="conteo.csv", mime="text/csv", use_container_width=True)
     if st.checkbox("Quiero borrar este conteo") and st.button("Borrar conteo"):
-        datos["hist"] = []
-        guardar()
+        modificar(lambda h: h.clear())
         st.rerun()
 
 
@@ -177,12 +188,30 @@ def limpio(texto):
 
 
 def a_precio(texto):
-    t = re.sub(r"[^0-9.,]", "", str(texto).replace("S/", ""))
-    t = t.replace(",", ".") if "." not in t else t.replace(",", "")
+    t = re.sub(r"(?i)s/\.?", "", str(texto))
+    t = re.sub(r"[^0-9.,]", "", t)
+    if "," in t and "." in t:  # el último separador es el decimal
+        miles = "." if t.rfind(",") > t.rfind(".") else ","
+        t = t.replace(miles, "")
+    elif re.fullmatch(r"[1-9]\d{0,2}(,\d{3})+", t):  # 1,250
+        t = t.replace(",", "")
     try:
-        return float(t)
+        return float(t.replace(",", "."))
     except ValueError:
         return 0.0
+
+
+def leer_tabla(archivo):
+    if not archivo.name.lower().endswith(".csv"):
+        return pd.read_excel(archivo, dtype=str).fillna("")
+    crudo = archivo.getvalue()
+    try:
+        texto = crudo.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        texto = crudo.decode("latin-1")
+    encabezado = texto.split("\n", 1)[0]
+    separador = max(";,\t|", key=encabezado.count)
+    return pd.read_csv(io.StringIO(texto), sep=separador, dtype=str).fillna("")
 
 
 def cargar_lista(abierto):
@@ -190,23 +219,46 @@ def cargar_lista(abierto):
         archivo = st.file_uploader("Archivo con código, nombre y precio", type=["xlsx", "csv"])
         if not archivo:
             return
-        leer = pd.read_csv if archivo.name.lower().endswith(".csv") else pd.read_excel
-        tabla = leer(archivo, dtype=str).fillna("")
+        try:
+            tabla = leer_tabla(archivo)
+        except Exception:
+            st.error("No pude leer el archivo. Revisa que sea un Excel o CSV válido.")
+            return
         cols = list(tabla.columns)
         elegir = lambda t, i: st.selectbox(t, cols, index=min(i, len(cols) - 1))
         cod, nom, pre = elegir("Columna del código", 0), elegir("Columna del nombre", 1), elegir("Columna del precio", 2)
+
+        filas = [(str(a).strip().upper(), str(b).strip(), a_precio(p))
+                 for a, b, p in zip(tabla[cod], tabla[nom], tabla[pre])]
+        validas = [f for f in filas if f[0] and f[2] > 0]
+        productos = {a: [b, p] for a, b, p in validas}
+        if not productos:
+            st.error("No encontré precios válidos. Revisa las columnas elegidas.")
+            return
+
+        st.caption(f"Vista previa: {len(productos)} productos, {len(filas) - len(validas)} filas omitidas.")
+        st.dataframe(pd.DataFrame(validas[:10], columns=["Código", "Producto", "Precio"]),
+                     hide_index=True, use_container_width=True)
+        repetidos = pd.Series([f[0] for f in validas])
+        repetidos = repetidos[repetidos.duplicated()].unique()
+        if len(repetidos):
+            st.warning(f"{len(repetidos)} códigos repetidos (se usará la última fila): "
+                       + ", ".join(repetidos[:10]))
+
         if st.button("Usar esta lista", type="primary"):
-            productos = {str(a).strip().upper(): [str(b).strip(), a_precio(p)]
-                         for a, b, p in zip(tabla[cod], tabla[nom], tabla[pre])
-                         if str(a).strip() and a_precio(p) > 0}
-            if not productos:
-                st.error("No encontré precios válidos. Revisa las columnas elegidas.")
-                return
             with open(ruta_lista() + ".tmp", "w", encoding="utf-8") as f:
                 json.dump({"fecha": time.strftime("%d/%m/%Y"), "productos": productos}, f, ensure_ascii=False)
             os.replace(ruta_lista() + ".tmp", ruta_lista())
-            st.session_state.aviso = f"{len(productos)} productos cargados. {len(tabla) - len(productos)} filas omitidas."
+            st.session_state.aviso = f"{len(productos)} productos cargados."
             st.rerun()
+
+
+def cambiar_cantidad(codigo):
+    st.session_state.coti[codigo] = int(st.session_state[f"q_{codigo}"])
+
+
+def quitar(codigo):
+    st.session_state.coti.pop(codigo, None)
 
 
 def pantalla_caja():
@@ -259,7 +311,12 @@ def pantalla_caja():
         if validos:
             st.subheader("Cotización")
             for k, n in validos.items():
-                st.write(f"{n} × {productos[k][0]}: S/ {n * productos[k][1]:,.2f}")
+                st.write(f"{productos[k][0]}: S/ {n * productos[k][1]:,.2f}")
+                col_cant, col_quitar = st.columns([2, 1])
+                st.session_state[f"q_{k}"] = n
+                col_cant.number_input("Cantidad", min_value=1, step=1, key=f"q_{k}",
+                                      on_change=cambiar_cantidad, args=(k,), label_visibility="collapsed")
+                col_quitar.button("Quitar", key=f"x_{k}", on_click=quitar, args=(k,), use_container_width=True)
             st.metric("Total", f"S/ {sum(n * productos[k][1] for k, n in validos.items()):,.2f}")
             st.button("Nueva cotización", on_click=coti.clear, use_container_width=True)
 
