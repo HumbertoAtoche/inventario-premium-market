@@ -365,6 +365,46 @@ def pdf_completo(etiquetas):
     return pdf_etiquetas(etiquetas)
 
 
+def pantalla_precios_cuadros():
+    lista = leer_lista()
+    productos, extras = lista["productos"], lista.get("extras", {})
+    if not productos:
+        pantalla_precios()
+        return
+    modo = st.radio("Modo", ["Buscar", "Escanear con cámara"], horizontal=True, label_visibility="collapsed")
+    if modo != "Buscar":
+        pantalla_precios()
+        return
+    titulo_simple("Consulta de precios")
+    consulta = st.text_input("Escanea o escribe el nombre o código y pulsa Enter").strip()
+    exacto = codigo_actual(consulta.upper(), lista)
+    palabras = limpio(consulta).split()
+    halladas = [exacto] if exacto in productos else sorted(
+        (k for k, v in productos.items()
+         if all(p in limpio(f"{v[0]} {k} {extras.get(k, {}).get('sku', '')}") for p in palabras)),
+        key=lambda k: productos[k][0].casefold())
+    if not halladas:
+        st.warning("No hay productos con esa búsqueda.")
+        return
+    paginas = (len(halladas) + 23) // 24
+    st.session_state.precio_pag = min(st.session_state.get("precio_pag", 1), paginas)
+    pagina = st.number_input(f"Página (de {paginas}) · {len(halladas)} productos", 1, paginas, key="precio_pag")
+    cuadros = []
+    for k in halladas[(pagina - 1) * 24:pagina * 24]:
+        nombre, precio = productos[k]
+        extra = extras.get(k, {})
+        stock = extra.get("fila", {}).get("STOCK", "")
+        detalle = html.escape(extra.get("sku") or k) + (f" · Stock: {html.escape(stock)}" if stock else "")
+        cuadros.append('<div style="background:#fff;border:1px solid #eaeaea;border-radius:10px;padding:12px;'
+                       'display:flex;flex-direction:column;justify-content:space-between;gap:6px">'
+                       f'<div style="font-weight:600;font-size:.9rem;color:#171717">{html.escape(nombre)}</div>'
+                       f'<div style="font-weight:700;font-size:1.6rem;color:#d32630">S/ {precio:,.2f}</div>'
+                       f'<div style="font-size:.75rem;color:#666">{detalle}</div></div>')
+    st.markdown('<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px">'
+                + "".join(cuadros) + "</div>", unsafe_allow_html=True)
+    st.caption(f"Precios del listado subido el {lista['fecha']}.")
+
+
 def alternar_etiqueta(codigo):
     if st.session_state[f"ck_{codigo}"]:
         agregar_etiquetas([codigo])
@@ -1047,6 +1087,7 @@ if "Sesión" in permitidas:
 
 # El cotizador usa el mismo permiso que Precios.
 if "Precios" in permitidas:
+    PAGINAS["Precios"] = ("Precios", pantalla_precios_cuadros)
     PAGINAS["Caja"] = ("Cotizar con lista", pantalla_caja)
     permitidas.append("Caja")
     PAGINAS["Etiquetas"] = ("Etiquetas", pantalla_etiquetas)
