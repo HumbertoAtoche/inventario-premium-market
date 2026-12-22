@@ -123,6 +123,236 @@ CSS = """
 """
 
 
+# La portada se aplica únicamente mientras no hay una sesión autenticada.
+# El módulo de acceso sigue siendo responsable de validar las credenciales,
+# seleccionar la empresa y mantener todas las reglas de seguridad.
+CSS_PORTADA = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&display=swap');
+.stApp:has(.premium-login-brand) {
+    --premium-red: #d32630;
+    --premium-green: #2e7d32;
+    background: #fafafa !important;
+    background-image: none !important;
+    color: #171717;
+    font-family: 'Geist', system-ui, sans-serif !important;
+}
+.stApp:has(.premium-login-brand) [data-testid="stMain"],
+.stApp:has(.premium-login-brand) [data-testid="stMainBlockContainer"] {
+    background: transparent !important;
+    background-image: none !important;
+}
+.stApp:has(.premium-login-brand) [data-testid="stMainBlockContainer"] {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-height: 90vh;
+    min-height: 90dvh;
+    padding: clamp(2.8rem, 6vh, 4.5rem) 1rem 1.5rem !important;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+}
+.stApp:has(.premium-login-brand) [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] {
+    width: 100% !important;
+    align-items: center;
+}
+.stApp:has(.premium-login-brand) [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > [data-testid="stVerticalBlockBorderWrapper"] {
+    width: 100%;
+    max-width: 440px;
+}
+.stApp .st-key-premium_portada {
+    width: 100% !important;
+    max-width: 440px !important;
+    margin: 0 auto !important;
+    color: #171717 !important;
+    border: 1px solid #eaeaea !important;
+    background: #fff !important;
+    background-image: none !important;
+    border-radius: 16px !important;
+    box-shadow: 0 8px 30px rgba(23,23,23,.045) !important;
+    padding: clamp(20px, 4vw, 32px) !important;
+    box-sizing: border-box !important;
+}
+.stApp .st-key-premium_portada [data-testid="stVerticalBlock"] {
+    gap: .8rem !important;
+}
+.stApp .st-key-premium_portada :is(h1,h2,h3,p,label,input,button) {
+    font-family: 'Geist', system-ui, sans-serif !important;
+}
+/* Neutraliza fondos y tamaños de los paneles decorativos del acceso anterior,
+   sin cambiar el fondo de campos, botones ni mensajes de validación. */
+.stApp .st-key-premium_portada :is(div,section)[class*="login-"]:not(.premium-login-brand):not(.premium-login-footer) {
+    max-width: 100% !important;
+    min-width: 0 !important;
+    background-image: none !important;
+    box-shadow: none !important;
+}
+.stApp .st-key-premium_portada :is(div,section)[class*="login-card"],
+.stApp .st-key-premium_portada :is(div,section)[class*="login-shell"],
+.stApp .st-key-premium_portada :is(div,section)[class*="login-panel"] {
+    background: transparent !important;
+    border: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    min-height: 0 !important;
+}
+.premium-login-brand {
+    text-align: center;
+    padding: 0 0 12px;
+    border-bottom: 1px solid #eeeeee;
+    margin: 0 0 4px;
+}
+.premium-login-brand img {
+    display: block;
+    width: 178px;
+    max-width: 80%;
+    height: 70px;
+    object-fit: contain;
+    margin: 0 auto 8px;
+}
+.premium-login-brand strong {
+    display: block;
+    font-weight: 700;
+    font-size: 1.45rem;
+    color: #d32630;
+    letter-spacing: -.035em;
+}
+.premium-login-brand span {
+    display: block;
+    color: #666;
+    font-size: .82rem;
+    letter-spacing: .01em;
+}
+/* El acceso original usa columnas para la bienvenida y las credenciales.
+   Solo se retira una columna promocional sin controles; no se oculta
+   ninguna columna que contenga campos, botones o selectores. */
+.stApp .st-key-premium_portada [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stTextInput"]) {
+    flex-direction: column !important;
+    gap: .65rem !important;
+    align-items: stretch !important;
+}
+.stApp .st-key-premium_portada [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stTextInput"]) > [data-testid="stColumn"] {
+    flex: 1 1 auto !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    background: transparent !important;
+    box-shadow: none !important;
+}
+.stApp .st-key-premium_portada [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stTextInput"]) > [data-testid="stColumn"]:first-child:not(:only-child):has(img):not(:has(input,button,select,textarea,a,[data-testid="stForm"],[data-testid="stExpander"],[data-testid="stSelectbox"],[data-testid="stCheckbox"],[data-testid="stRadio"])) {
+    display: none !important;
+}
+.stApp .st-key-premium_portada :is([data-testid="stForm"],[data-testid="stVerticalBlockBorderWrapper"]) {
+    background: transparent !important;
+    background-image: none !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+}
+.stApp .st-key-premium_portada :is(h1,h2,h3) {
+    color: #171717 !important;
+    font-size: 1.45rem !important;
+    font-weight: 700 !important;
+    letter-spacing: -.035em;
+    line-height: 1.3 !important;
+}
+.stApp .st-key-premium_portada [data-testid="stWidgetLabel"] p {
+    color: #171717 !important;
+    font-weight: 600 !important;
+    font-size: .88rem !important;
+}
+.stApp .st-key-premium_portada [data-baseweb="input"] {
+    border-radius: 8px !important;
+    border-color: #e5e5e5 !important;
+    box-shadow: none !important;
+    background: #fff !important;
+}
+.stApp .st-key-premium_portada [data-baseweb="input"]:focus-within {
+    border-color: #d32630 !important;
+    box-shadow: 0 0 0 2px rgba(211,38,48,.12) !important;
+}
+.stApp .st-key-premium_portada input {
+    min-height: 46px !important;
+    font-size: 16px !important;
+    color: #171717 !important;
+    background: #fff !important;
+}
+.stApp .st-key-premium_portada input::placeholder { color: #8a8a8a !important; }
+.stApp .st-key-premium_portada :is([data-testid="stFormSubmitButton"],[data-testid="stButton"]) button {
+    min-height: 46px !important;
+    border-radius: 8px !important;
+    font-weight: 600 !important;
+    box-shadow: none !important;
+}
+.stApp .st-key-premium_portada :is([data-testid="stFormSubmitButton"],[data-testid="stButton"]) button:not(:disabled) {
+    background: #d32630 !important;
+    border: 1px solid #d32630 !important;
+    color: #fff !important;
+}
+.stApp .st-key-premium_portada :is([data-testid="stFormSubmitButton"],[data-testid="stButton"]) button:not(:disabled) * { color: #fff !important; }
+.stApp .st-key-premium_portada :is([data-testid="stFormSubmitButton"],[data-testid="stButton"]) button:not(:disabled):hover {
+    background: #a91b24 !important;
+    border-color: #a91b24 !important;
+}
+.stApp .st-key-premium_portada [data-testid="stExpander"] details {
+    border: 1px solid #eaeaea !important;
+    border-radius: 8px !important;
+    background: #fff !important;
+    color: #555 !important;
+    box-shadow: none !important;
+}
+.premium-login-footer {
+    text-align: center;
+    color: #666;
+    font-size: .78rem;
+    padding: 2px 0;
+}
+@media (max-width: 640px) {
+    .stApp:has(.premium-login-brand) [data-testid="stMainBlockContainer"] {
+        padding: 3rem .8rem 1rem !important;
+        justify-content: flex-start;
+    }
+    .stApp .st-key-premium_portada {
+        padding: 20px !important;
+        border-radius: 12px !important;
+    }
+    .premium-login-brand img { height: 56px; }
+}
+</style>
+"""
+
+
+def pantalla_login_premium():
+    """Portada corporativa; conserva el formulario nativo y su autenticación."""
+    st.markdown(CSS_PORTADA, unsafe_allow_html=True)
+    ruta = os.path.join(BASE_DIR, _est.logo_ruta) if _est.logo_ruta else ""
+    nombre = html.escape(str(_est.nombre))
+    logo = ""
+    if os.path.isfile(ruta):
+        try:
+            tipo = mimetypes.guess_type(ruta)[0] or "image/png"
+            with open(ruta, "rb") as f:
+                datos = base64.b64encode(f.read()).decode("ascii")
+            logo = f'<img src="data:{tipo};base64,{datos}" alt="{nombre}">'
+        except OSError:
+            pass
+    marca = logo or f"<strong>{nombre}</strong>"
+    with st.container(key="premium_portada"):
+        st.markdown(
+            f'<div class="premium-login-brand">{marca}<span>Gestión interna</span></div>',
+            unsafe_allow_html=True,
+        )
+        # Se ejecuta exactamente la función original: no se replica el login.
+        pantalla_login()
+    st.markdown(
+        f'<div class="premium-login-footer">{nombre} · Plataforma de gestión</div>',
+        unsafe_allow_html=True,
+    )
+
+
+
 @st.cache_resource
 def _cerrojo():
     """Un solo candado compartido por todas las sesiones del servidor."""
@@ -1011,7 +1241,7 @@ if not st.session_state.autenticado:
     for _k in ("_inicio", "coti", "consulta", "elegido"):
         st.session_state.pop(_k, None)
     try:
-        pantalla_login()
+        pantalla_login_premium()
     except Exception as exc:
         mostrar_error_google(exc, "el inicio de sesión")
     st.stop()
