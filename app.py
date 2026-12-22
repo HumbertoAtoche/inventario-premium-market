@@ -365,52 +365,6 @@ def pdf_completo(etiquetas):
     return pdf_etiquetas(etiquetas)
 
 
-def pantalla_precios_cuadros():
-    lista = leer_lista()
-    productos, extras = lista["productos"], lista.get("extras", {})
-    if not productos:
-        pantalla_precios()
-        return
-    titulo_simple("Consulta de precios")
-    buscar, camara = st.columns([4, 1], vertical_alignment="bottom")
-    if camara.toggle("Usar cámara", key="precio_camara"):
-        pantalla_precios()
-        return
-    consulta = buscar.text_input("Buscar", placeholder="Escanea o escribe nombre o código",
-                                 label_visibility="collapsed").strip()
-    exacto = codigo_actual(consulta.upper(), lista)
-    palabras = limpio(consulta).split()
-    halladas = [exacto] if exacto in productos else sorted(
-        (k for k, v in productos.items()
-         if all(p in limpio(f"{v[0]} {k} {extras.get(k, {}).get('sku', '')}") for p in palabras)),
-        key=lambda k: productos[k][0].casefold())
-    if not halladas:
-        st.warning("No hay productos con esa búsqueda.")
-        return
-    paginas = (len(halladas) + 23) // 24
-    pagina = st.session_state.precio_pag = min(st.session_state.get("precio_pag", 1), paginas)
-    cuadros = []
-    for k in halladas[(pagina - 1) * 24:pagina * 24]:
-        nombre, precio = productos[k]
-        extra = extras.get(k, {})
-        stock = extra.get("fila", {}).get("STOCK", "")
-        cuadros.append(f'<div class="pc"><div class="pc-n">{html.escape(nombre)}</div>'
-                       f'<div><div class="pc-p"><small>S/</small>{precio:,.2f}</div>'
-                       f'<div class="pc-d"><span>{html.escape(extra.get("sku") or k)}</span>'
-                       f'<span>{"Stock " + html.escape(stock) if stock else ""}</span></div></div></div>')
-    st.markdown("""<style>
-.pc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; margin-top: 6px; }
-.pc { background: #fff; border: 1px solid #ececec; border-radius: 8px; padding: 16px 16px 12px; display: flex; flex-direction: column; justify-content: space-between; gap: 14px; }
-.pc-n { font-size: .85rem; font-weight: 500; line-height: 1.4; color: #444; height: 2.8em; overflow: hidden; }
-.pc-p { font-size: 1.5rem; font-weight: 600; color: #171717; letter-spacing: -.02em; }
-.pc-p small { font-size: .8rem; font-weight: 500; color: #888; margin-right: 4px; }
-.pc-d { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid #f0f0f0; margin-top: 8px; padding-top: 8px; font-size: .68rem; color: #999; }
-</style>""" + '<div class="pc-grid">' + "".join(cuadros) + "</div>", unsafe_allow_html=True)
-    info, control = st.columns([4, 1], vertical_alignment="center")
-    info.caption(f"{len(halladas)} productos · página {pagina} de {paginas} · listado del {lista['fecha']}")
-    control.number_input("Página", 1, paginas, key="precio_pag", label_visibility="collapsed")
-
-
 def alternar_etiqueta(codigo):
     if st.session_state[f"ck_{codigo}"]:
         agregar_etiquetas([codigo])
@@ -1093,7 +1047,6 @@ if "Sesión" in permitidas:
 
 # El cotizador usa el mismo permiso que Precios.
 if "Precios" in permitidas:
-    PAGINAS["Precios"] = ("Precios", pantalla_precios_cuadros)
     PAGINAS["Caja"] = ("Cotizar con lista", pantalla_caja)
     permitidas.append("Caja")
     PAGINAS["Etiquetas"] = ("Etiquetas", pantalla_etiquetas)
