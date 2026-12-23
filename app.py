@@ -39,6 +39,12 @@ if st.session_state.get("autenticado"):
     st.markdown("<style>.st-key-premium_portada, .premium-login-footer {display:none !important;}</style>",
                 unsafe_allow_html=True)
 
+_cargando = None
+if st.session_state.get("autenticado"):
+    _cargando = st.empty()
+    if not st.session_state.get("_app_lista"):
+        _cargando.info("Cargando inventario…", icon="⏳")
+
 from inventario.navegacion import _cerrar_sesion
 from inventario.nucleo import errores, permisos
 from inventario.pantallas.acceso import asistente_inicial, necesita_asistente, pantalla_login
@@ -1057,26 +1063,68 @@ def excel(hojas):
     return salida.getvalue()
 
 
+def datos_de_sesion(id_sesion, lista):
+    """Catálogo al abrir la sesión y cantidades contadas (incluye zonas y reconteos)."""
+    productos, extras = {}, {}
+    for r in sv.universo_sesion(id_sesion).to_dict("records"):
+        k = codigo_vencimiento(r.get("CodigoBarras") or r.get("CodigoProducto"), r.get("CodigoProducto"), lista)
+        productos[k] = [str(r.get("Producto", "")), a_precio(r.get("PrecioVenta", ""))]
+        extras[k] = {"sku": str(r.get("CodigoProducto", "")), "categoria": str(r.get("Categoria", "")),
+                     "fila": {"STOCK": str(r.get("StockSistema", "")), "PRECIO COMPRA": str(r.get("CostoUnitario", ""))}}
+    fechas = {}
+    for (k, dia, _), r in vigentes_vencimiento(registros_vencimiento(), lista).items():
+        if (cantidad_vencimiento(r.get("Cantidad")) or 0) > 0:
+            fechas[k] = min(fechas.get(k, dia), dia)
+    historico = {**lista, "productos": productos, "extras": extras}
+    df = sv.conteos_vigentes(sv.cargar_conteos())
+    entradas = []
+    for r in df[df["IdSesion"].astype(str) == str(id_sesion)].to_dict("records"):
+        k = codigo_vencimiento(r.get("CodigoBarras") or r.get("CodigoProducto"), r.get("CodigoProducto"), historico)
+        entradas.append([k, float(r["StockFisico"]), False, fechas[k].isoformat() if k in fechas else "", 0])
+    return historico, entradas
+
+
 def pantalla_cierre():
     titulo_simple("Cierre de inventario")
     lista = leer_lista()
-    entradas = []
-    for ruta in archivos_conteo(lista):
-        with open(ruta, encoding="utf-8") as f:
-            entradas += json.load(f)["hist"]
-    historico = leer_lista(incluir_inactivos=True)
-    # Un retirado que ya fue contado permanece visible en el cierre del lector;
-    # no se agrega como faltante si nunca se contó.
-    for codigo in resumir(entradas, historico):
-        if codigo not in lista["productos"] and codigo in historico["productos"]:
-            lista["productos"][codigo] = historico["productos"][codigo]
-            lista["extras"][codigo] = historico["extras"][codigo]
-    conteo = resumir(entradas, lista)
-    if not conteo:
-        st.info("Todavía no hay productos contados en «Conteo con lector».")
+    sesiones = sv.cargar_sesiones()
+    opciones = {}
+    if not sesiones.empty:
+        for r in reversed(sesiones.to_dict("records")):
+            opciones[str(r["IdSesion"])] = f"{r['NombreSesion']} · {r['FechaInicio']} · {r['Estado']}"
+    if archivos_conteo(lista):
+        opciones["lector"] = "Conteo anterior (lector)"
+    if not opciones:
+        st.info("Todavía no hay sesiones de inventario.")
         return
-    st.caption(f"Stock comparado con {'el listado subido el ' + lista['fecha'] if lista.get('fecha') else 'el catálogo vigente'}. "
-               "Incluye los conteos de todos los usuarios.")
+    origen = st.selectbox("Inventario a cerrar", list(opciones), format_func=opciones.get)
+    if origen != "lector":
+        lista, entradas = datos_de_sesion(origen, lista)
+        conteo = resumir(entradas, lista)
+        if not conteo:
+            st.info("Esta sesión todavía no tiene productos contados.")
+            return
+        if "ABIERTA" in opciones[origen]:
+            st.warning("La sesión sigue abierta. Ciérrala en «Sesiones» antes de descargar el reporte final.")
+        st.caption("Stock comparado con el que había al abrir la sesión.")
+    else:
+        entradas = []
+        for ruta in archivos_conteo(lista):
+            with open(ruta, encoding="utf-8") as f:
+                entradas += json.load(f)["hist"]
+        historico = leer_lista(incluir_inactivos=True)
+        # Un retirado que ya fue contado permanece visible en el cierre del lector;
+        # no se agrega como faltante si nunca se contó.
+        for codigo in resumir(entradas, historico):
+            if codigo not in lista["productos"] and codigo in historico["productos"]:
+                lista["productos"][codigo] = historico["productos"][codigo]
+                lista["extras"][codigo] = historico["extras"][codigo]
+        conteo = resumir(entradas, lista)
+        if not conteo:
+            st.info("El conteo anterior no tiene productos.")
+            return
+        st.caption(f"Stock comparado con {'el listado subido el ' + lista['fecha'] if lista.get('fecha') else 'el catálogo vigente'}. "
+                   "Incluye los conteos de todos los usuarios.")
     completo = st.checkbox("El inventario fue completo: lo no escaneado cuenta como faltante")
     base = st.radio("Valorizar el desfase a", ["Precio de venta", "Precio de compra"], horizontal=True)
     compensar = st.checkbox("Restar los sobrantes del desfase")
@@ -1152,9 +1200,10 @@ def pantalla_cierre():
     st.download_button("Descargar plantilla para el sistema (Excel)",
                        excel({"Campos": pd.DataFrame(plantilla, columns=PLANTILLA)}),
                        file_name="importar_productos.xlsx", type="primary", use_container_width=True)
-    st.divider()
-    confirmar = st.checkbox("Ya descargué el reporte y la plantilla", key="confirmar_cierre")
-    st.button("Empezar un inventario nuevo", on_click=reiniciar_inventario, disabled=not confirmar)
+    if origen == "lector":
+        st.divider()
+        confirmar = st.checkbox("Ya descargué el reporte y la plantilla", key="confirmar_cierre")
+        st.button("Empezar un inventario nuevo", on_click=reiniciar_inventario, disabled=not confirmar)
 
 
 def validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy, permitir_cero=False):
@@ -1734,6 +1783,15 @@ def refrescar_conteo_sesion():
             cargador.clear()
 
 
+def registrar_fecha_conteo(p, fecha, cantidad, sumar):
+    """Guarda en Vencimientos la fecha indicada al contar."""
+    lista = leer_lista(True)
+    codigo = codigo_vencimiento(p.get("CodigoBarras") or p.get("CodigoProducto"), p.get("CodigoProducto"), lista)
+    previo = vigentes_vencimiento(registros_vencimiento(), lista).get((codigo, fecha, "")) or {}
+    total = cantidad + (cantidad_vencimiento(previo.get("Cantidad")) or 0 if sumar else 0)
+    guardar_vencimiento(codigo, fecha, "", total, "Registrado al contar", previo.get("IdRegistro", ""))
+
+
 def producto_tienda_unica(producto,sesion):
     """Conteo V2.1 sobre servicios oficiales. Sumar guarda el total nuevo;
     reemplazar conserva la fila anterior como histórico de reconteo."""
@@ -1762,7 +1820,7 @@ def producto_tienda_unica(producto,sesion):
     if st.session_state.get(draft)!=ficha:
         st.session_state[draft]=ficha
         st.session_state[base+"firma"]=firma_conteo_sesion(previo)
-        for c in ("modo","cantidad","motivo","verificado","critico","solicitar"):
+        for c in ("modo","cantidad","motivo","verificado","critico","solicitar","vence"):
             st.session_state.pop(base+c,None)
     forzado=bool(st.session_state.get("reconteo_activo",False))
     if forzado and previo is None:
@@ -1834,6 +1892,8 @@ def producto_tienda_unica(producto,sesion):
         critico=not zona and not ciego and sv.es_diferencia_critica(stock,nuevo,costo)
         if critico:
             st.warning("Diferencia significativa. Confirma que verificaste físicamente la cantidad.")
+        vence=st.date_input("Vencimiento de estas unidades (opcional)",value=None,format="DD/MM/YYYY",
+                            min_value=datetime.date(2020,1,1),max_value=datetime.date(2045,12,31),key=base+"vence")
         # Para reemplazar se exige motivo como en el flujo original; para sumar
         # se conserva la justificación automática con cantidad añadida.
         motivo=st.text_input("Motivo de corrección" if modo=="Reemplazar" else "Observación (opcional)",
@@ -1881,6 +1941,13 @@ def producto_tienda_unica(producto,sesion):
                                 sv.solicitar_reconteo(actual,p,usuario,"Diferencia crítica después de sumar unidades")
                             except Exception:
                                 st.session_state["v21_sesion_alerta"]="El conteo fue guardado, pero no se pudo generar la solicitud de reconteo. Revisa la diferencia desde Resultados."
+                if vence and cantidad>0:
+                    # El conteo ya está guardado: un fallo aquí solo genera un aviso.
+                    try:
+                        registrar_fecha_conteo(p,vence,float(cantidad),modo=="Sumar")
+                    except Exception as exc:
+                        st.session_state["v21_sesion_alerta"]=("El conteo se guardó, pero la fecha no. "
+                                                               f"Regístrala en Vencimientos. {exc}")
                 terminar(reabrir=True)
             except ValueError as exc:
                 st.error(str(exc))
@@ -2534,7 +2601,7 @@ def nombre_usuario():
         return u
     datos = u if hasattr(u, "get") else getattr(u, "__dict__", {})
     datos = {str(k).lower(): v for k, v in datos.items()}
-    for clave in ("nombre", "nombre_completo", "name", "usuario", "username", "email", "correo"):
+    for clave in ("nombrecompleto", "nombre", "nombre_completo", "name", "usuario", "username", "email", "correo"):
         if datos.get(clave):
             return str(datos[clave])
     return "equipo"
@@ -2960,6 +3027,9 @@ def pantalla_panel():
     if not productos:
         st.warning("No hay un listado de productos cargado, por eso el tablero está en cero. "
                    "Súbelo en «Ajustes → Importar datos».")
+    abierta = sv.obtener_sesion_abierta()
+    if abierta:
+        contados = sv.metricas_cobertura(abierta["IdSesion"], abierta["Sucursal"])["contados"]
     tablero_resumen(lista, contados, total_vencen)
     st.subheader("Pendientes")
     tarjetas = [("Vencidos y próximos (30 días)", total_vencen if total_vencen is not None else "—", "Vencimientos", "Ver vencimientos"),
@@ -3002,7 +3072,7 @@ def ir(ruta):
 
 GRUPOS = {
     "Tienda": ("Precios", "Caja", "Etiquetas", "Cambios"),
-    "Inventario": ("Escáner", "Sesión", "Inventario", "Vencimientos", "Zonas", "Modificados", "Cierre"),
+    "Inventario": ("Sesión", "Inventario", "Vencimientos", "Zonas", "Modificados"),
     "Reportes": ("Inicio", "Resultados", "Análisis"),
 }
 ICONOS = {
@@ -3039,15 +3109,33 @@ def datos_usuario():
     usuario = nombre_usuario()
     sucursal = st.session_state.get("sucursal")
     detalle = sucursal if isinstance(sucursal, str) else "Usuario conectado"
-    st.markdown(f'<div class="usuario">{avatar(usuario)}<strong>{html.escape(str(usuario))}</strong>'
+    st.markdown(f'<div class="usuario">{avatar(str(getattr(st.session_state.usuario, "get", lambda *_: usuario)("Usuario", usuario)))}<strong>{html.escape(str(usuario))}</strong>'
                 f'<span>{html.escape(detalle)}</span></div>', unsafe_allow_html=True)
+
+
+def ir_desde_menu(ruta):
+    ir(ruta)
+    st.session_state["_cerrar_menu"] = time.time()
+
+
+def cerrar_menu_en_celular():
+    """En pantallas angostas, cierra el menú después de elegir una opción."""
+    marca = st.session_state.pop("_cerrar_menu", None)
+    if not marca:
+        return
+    st.html(f"""<script>/* {marca} */
+    if (window.innerWidth < 768) {{
+        const b = document.querySelector('[data-testid="stSidebarCollapseButton"] button');
+        if (b) b.click();
+    }}
+    </script>""", unsafe_allow_javascript=True)
 
 
 def boton(ruta, donde, clave):
     donde.button(PAGINAS[ruta][0], key=f"{clave}_{ruta}", use_container_width=True,
                  icon=f":material/{ICONOS.get(ruta, 'chevron_right')}:",
                  type="primary" if st.session_state.pagina == ruta else "secondary",
-                 on_click=ir, args=(ruta,))
+                 on_click=ir_desde_menu if clave == "menu" else ir, args=(ruta,))
 
 
 # ---------- Descargas en Excel ----------
@@ -3250,6 +3338,7 @@ except Exception as exc:
 
 # --- acceso ---
 if not st.session_state.autenticado:
+    st.session_state.pop("_app_lista", None)
     # Cada inicio de sesión empieza en Precios.
     st.session_state.pagina = "Precios"
     st.session_state["_pm_abrir_precios"] = True
@@ -3290,7 +3379,7 @@ except Exception as exc:
 
 PAGINAS["Importar datos"] = ("Importar datos", pantalla_importar_unica)
 PAGINAS["Precios"] = ("Consulta de precios", pantalla_precios_actual)
-PAGINAS["Sesión"] = ("Conteo por sesión", pantalla_sesion_unica)
+PAGINAS["Sesión"] = ("Sesiones", pantalla_sesion_unica)
 
 # V2.2: consulta para los roles de inventario, actualización según permisos.
 if permisos.tiene(st.session_state.usuario, "movimientos_ver"):
@@ -3299,8 +3388,10 @@ if permisos.tiene(st.session_state.usuario, "movimientos_ver"):
 
 # El escáner usa el mismo permiso que el conteo.
 if "Sesión" in permitidas:
-    PAGINAS["Escáner"] = ("Conteo con lector", pantalla_escaner)
-    permitidas.append("Escáner")
+    # El conteo anterior queda solo en Ajustes del administrador, para cerrar lo ya contado.
+    if {"Importar datos", "Configuración"} & set(permitidas):
+        PAGINAS["Escáner"] = ("Conteo anterior (lector)", pantalla_escaner)
+        permitidas.append("Escáner")
     PAGINAS["Modificados"] = ("Modificados", pantalla_modificados)
     permitidas.append("Modificados")
 
@@ -3317,6 +3408,18 @@ if {"Importar datos", "Configuración"} & set(permitidas):
     permitidas.append("Cambios")
     PAGINAS["Cierre"] = ("Cierre de inventario", pantalla_cierre)
     permitidas.append("Cierre")
+
+def pantalla_contar():
+    """Único punto de conteo para todo el equipo."""
+    if not sv.obtener_sesion_abierta() and not permisos.tiene(st.session_state.usuario, "sesiones"):
+        titulo_simple("Contar")
+        st.info("No hay una sesión abierta. Pide a un administrador o supervisor que abra una.")
+        return
+    pantalla_inventario()
+
+
+if "Inventario" in permitidas:
+    PAGINAS["Inventario"] = ("Contar", pantalla_contar)
 
 if "Inicio" in permitidas:
     PAGINAS["Inicio"] = ("Panel", pantalla_panel)
@@ -3358,13 +3461,15 @@ if not permitidas:
     st.warning("Tu usuario no tiene acceso a estas secciones. Pide el permiso al administrador.")
     st.stop()
 
+cerrar_menu_en_celular()
+
 # --- accesos fijos, solo en celular ---
-movil = [r for r in ("Precios", "Escáner" if "Escáner" in permitidas else "Inventario", "Sesión", "Vencimientos") if r in permitidas]
+movil = [r for r in ("Precios", "Inventario", "Vencimientos") if r in permitidas]
 if movil:
     with st.container(key="premium_movil_nav"):
         columnas = st.columns(len(movil))
         for columna, ruta in zip(columnas, movil):
-            columna.button({"Precios":"Precio","Escáner":"Contar","Inventario":"Contar","Sesión":"Sesión","Vencimientos":"Vence"}[ruta],
+            columna.button({"Precios":"Precio","Inventario":"Contar","Vencimientos":"Vence"}[ruta],
                            key=f"movil_{ruta}", use_container_width=True,
                            type="primary" if st.session_state.pagina == ruta else "secondary",
                            on_click=ir, args=(ruta,))
@@ -3374,3 +3479,7 @@ try:
     PAGINAS[st.session_state.pagina][1]()
 except Exception as exc:
     mostrar_error_google(exc, "la carga de la pantalla")
+
+if _cargando is not None:
+    _cargando.empty()
+    st.session_state["_app_lista"] = True
