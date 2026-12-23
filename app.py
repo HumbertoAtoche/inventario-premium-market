@@ -1206,8 +1206,8 @@ def pantalla_escaner():
     filas = pd.DataFrame([fila(c, t) for c, t in reversed(list(totales.items()))],
                          columns=["Código", "SKU", "Producto", "Cantidad", "Stock sistema", "Vencidos", "Diferencia", "Vence"])
     st.dataframe(filas, hide_index=True, use_container_width=True)
-    st.download_button("Descargar conteo (CSV)", filas.to_csv(index=False).encode("utf-8-sig"),
-                       file_name="conteo.csv", mime="text/csv", use_container_width=True)
+    st.download_button("Descargar conteo (Excel)", excel({"Conteo": filas}),
+                       file_name="conteo.xlsx", mime=MIME_EXCEL, use_container_width=True)
     if st.checkbox("Quiero borrar este conteo") and st.button("Borrar conteo"):
         modificar(lambda h: h.clear())
         st.rerun()
@@ -1229,6 +1229,17 @@ def clave_catalogo(p):
     return (limpiar_codigo(p.get("CodigoBarras", "")) or limpiar_codigo(p.get("CodigoProducto", ""))).upper()
 
 
+# Premium Market opera una sola tienda. Los campos Sucursal antiguos se
+# mantienen para compatibilidad histórica; no representan almacenes distintos.
+SUCURSAL_UNICA = "Principal"
+
+def filtrar_tienda_unica(df, usuario, columna="Sucursal"):
+    # Los roles originales siguen controlando las pantallas y las escrituras.
+    # No se excluyen registros de la misma tienda por nombres históricos.
+    return df
+
+permisos.filtrar_sucursales = filtrar_tienda_unica
+
 # La tabla física conserva sus filas. Solo la vista de consumo omite códigos
 # repetidos, siguiendo el mismo criterio del importador original (última fila).
 _cargar_inventario_original = getattr(sv.cargar_inventario, "_pm_original", sv.cargar_inventario)
@@ -1238,7 +1249,9 @@ def catalogo_sin_duplicados():
     if d.empty:
         return d
     claves = d.apply(clave_catalogo, axis=1)
-    return d.loc[claves.eq("") | ~claves.duplicated(keep="last")].copy()
+    vista=d.loc[claves.eq("") | ~claves.duplicated(keep="last")].copy()
+    vista["Sucursal"]=SUCURSAL_UNICA
+    return vista
 
 catalogo_sin_duplicados._pm_original = _cargar_inventario_original
 catalogo_sin_duplicados.clear = _cargar_inventario_original.clear
@@ -1250,6 +1263,66 @@ for _nombre, _mod in list(sys.modules.items()):
         _fn = getattr(_mod, "cargar_inventario", None)
         if _fn is _cargar_inventario_original or getattr(_fn, "_pm_original", None) is _cargar_inventario_original:
             _mod.cargar_inventario = catalogo_sin_duplicados
+
+def inventario_tienda_unica(inv,sucursal=""):
+    if inv is None or inv.empty:
+        return inv
+    d=inv.copy()
+    d["Sucursal"]=str(sucursal or SUCURSAL_UNICA)
+    return d
+
+def clave_producto_tienda_unica(df):
+    return df.apply(clave_catalogo,axis=1).where(
+        lambda x:x.ne(""),df["Producto"].astype(str).str.strip().str.upper())
+
+_universo_original=getattr(sv.universo_sesion,"_pm_original",sv.universo_sesion)
+def universo_tienda_unica(id_sesion,sucursal=""):
+    d=_universo_original(id_sesion,sucursal)
+    if d.empty:
+        return d
+    claves=clave_producto_tienda_unica(d)
+    return d.loc[~claves.duplicated(keep="last")].copy()
+universo_tienda_unica._pm_original=_universo_original
+
+sv.inventario_de_sucursal=inventario_tienda_unica
+sv.clave_producto=clave_producto_tienda_unica
+sv.universo_sesion=universo_tienda_unica
+for _nom,_modulo_tienda in list(sys.modules.items()):
+    if _nom.startswith("inventario.pantallas.") and _modulo_tienda is not None:
+        for _servicio in ("inventario_de_sucursal","clave_producto","universo_sesion"):
+            if hasattr(_modulo_tienda,_servicio):
+                setattr(_modulo_tienda,_servicio,getattr(sv,_servicio))
+
+# Las sesiones anteriores conservan su sucursal de registro. El producto que
+# se entrega al flujo de conteo nativo usa la misma referencia histórica.
+from inventario.pantallas import conteo as _conteo_mod
+_producto_nativo=getattr(_conteo_mod.pantalla_producto,"_pm_original",_conteo_mod.pantalla_producto)
+def producto_tienda_unica(producto,sesion):
+    p=dict(producto)
+    p["Sucursal"]=str(sesion.get("Sucursal") or SUCURSAL_UNICA)
+    return _producto_nativo(p,sesion)
+producto_tienda_unica._pm_original=_producto_nativo
+_conteo_mod.pantalla_producto=producto_tienda_unica
+
+def pantalla_sesion_unica():
+    if sv.obtener_sesion_abierta():
+        return pantalla_sesion()
+    titulo_simple("Sesiones de inventario")
+    st.info("No hay una sesión abierta. Crea una para comenzar el conteo físico.")
+    with st.form("crear_sesion"):
+        nombre=st.text_input("Nombre de la sesión",placeholder="Ej. Inventario general")
+        observacion=st.text_input("Observación",placeholder="Opcional")
+        if st.form_submit_button("Crear sesión",use_container_width=True):
+            if not nombre.strip():
+                st.error("Ingresa el nombre de la sesión.")
+            elif not permisos.tiene(st.session_state.usuario,"sesiones"):
+                st.error("No tienes permiso para abrir sesiones.")
+            else:
+                try:
+                    sv.crear_sesion(nombre,SUCURSAL_UNICA,st.session_state.usuario,observacion)
+                    st.rerun()
+                except Exception as exc:
+                    mostrar_error_google(exc,"creación de sesión")
 
 def diagnostico_duplicados():
     d = _cargar_inventario_original()
@@ -1284,7 +1357,7 @@ def revisar_duplicados():
         cols=["Código efectivo","CodigoProducto","Producto","PrecioVenta","CostoUnitario","StockSistema","Registro utilizado","Datos distintos"]
         st.dataframe(dup[cols],hide_index=True,use_container_width=True)
         st.caption(f"{len(conflictos)} códigos con diferencias de producto, SKU, precio, costo o stock.")
-        st.download_button("Descargar duplicados (CSV)",dup[cols].to_csv(index=False).encode("utf-8-sig"),file_name="duplicados_catalogo.csv",mime="text/csv",key="pm_dup_csv")
+        st.download_button("Descargar duplicados (Excel)",excel({"Duplicados":dup[cols]}),file_name="duplicados_catalogo.xlsx",mime=MIME_EXCEL,key="pm_dup_xlsx")
 
 def leer_lista():
     """Vista del catálogo oficial en el formato que usan las pantallas existentes.
@@ -1441,8 +1514,7 @@ def importar_catalogo(df, mapeo, archivo, offset):
         inventario = sv.cargar_inventario()
         inventario_original = _cargar_inventario_original()
         # Una tienda: conservar el nombre de la sucursal original, sin selector.
-        existentes = [str(x).strip() for x in inventario_original["Sucursal"].unique() if str(x).strip()]
-        sucursal = existentes[0] if len(existentes) == 1 else (cfg().sucursales or ["Principal"])[0]
+        sucursal = SUCURSAL_UNICA
         mapeo = dict(mapeo, Sucursal=None)
         out, errores, advertencias, fuentes = convertir_catalogo_tolerante(df, mapeo, sucursal, offset)
         if errores or out.empty:
@@ -1451,8 +1523,6 @@ def importar_catalogo(df, mapeo, archivo, offset):
         for c in ("StockSistema", "CostoUnitario", "PrecioVenta"):
             if not mapeo.get(c) or any(not str(f.get(mapeo[c],"")).strip() for f in fuentes.values()):
                 raise ValueError("Incluye stock, precio de compra y precio de venta en todas las filas (0 si corresponde).")
-        if len(existentes) > 1:
-            raise ValueError("El catálogo existente contiene más de una sucursal. No se modificó; revisa los registros antes de importar.")
         previos = {clave_catalogo(r):r for r in inventario.to_dict("records")}
         por_sku = {}
         for k,r in previos.items():
@@ -1502,12 +1572,12 @@ def importar_catalogo(df, mapeo, archivo, offset):
             productos[k] = [str(r["Producto"]),float(r["PrecioVenta"])]
             extras[k] = {**old,"sku":str(r["CodigoProducto"]),"categoria":str(r["Categoria"]),"fila":fila}
         registrar_precios(anterior, productos, extras)
-        if not inventario_original.empty and inventario_original["Sucursal"].astype(str).str.strip().eq("").any():
+        if not inventario_original.empty and inventario_original["Sucursal"].astype(str).str.strip().ne(sucursal).any():
             ws=tabla("inventario")
             grid=ws.get_all_values()
             pos=grid[0].index("Sucursal")
             col=num_a_col(pos+1)
-            valores=[[r[pos] if len(r)>pos and str(r[pos]).strip() else sucursal] for r in grid[1:]]
+            valores=[[sucursal] for r in grid[1:]]
             if valores:
                 ws.update(f"{col}2:{col}{len(grid)}",valores,value_input_option="RAW")
                 sv.cargar_inventario.clear()
@@ -1922,6 +1992,174 @@ def boton(ruta, donde, clave):
                  on_click=ir, args=(ruta,))
 
 
+# ---------- Descargas en Excel ----------
+MIME_EXCEL = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_streamlit_original = st
+
+
+def campo_numerico_excel(nombre):
+    n = "".join(c for c in unicodedata.normalize("NFD", str(nombre).casefold()) if not unicodedata.combining(c))
+    n = re.sub(r"[^a-z0-9%]", "", n)
+    # Los códigos, SKU, identificadores, fechas y nombres se mantienen como texto.
+    return (n.startswith(("stock","cantidad","precio","costo","valor","unidades","productos",
+                          "exactitud","impacto","desfase","cobertura","conteos","horas","%"))
+            or n in {"diferencia","ajuste","faltantes","sobrantes","ok","vencidos",
+                     "cerosverificados","nolocalizados","pendientes","descuento",
+                     "productospendientes","total","n"})
+
+
+def convertir_csv_excel(contenido):
+    """Preserva códigos con ceros iniciales y convierte cantidades/importes en números."""
+    df = pd.read_csv(io.BytesIO(contenido), dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    for c in df.columns:
+        if campo_numerico_excel(c):
+            texto = df[c].astype(str).str.strip()
+            numeros = pd.to_numeric(texto, errors="coerce")
+            if numeros[texto.ne("")].notna().all():
+                df[c] = numeros
+    salida = io.BytesIO()
+    with pd.ExcelWriter(salida, engine="openpyxl") as libro:
+        df.to_excel(libro, sheet_name="Datos", index=False)
+        # No convertir textos que empiezan con "=" en fórmulas.
+        h=libro.sheets["Datos"]
+        for fila in h.iter_rows(min_row=2):
+            for celda in fila:
+                if celda.data_type == "f":
+                    celda.data_type = "s"
+    return salida.getvalue()
+
+
+@_streamlit_original.cache_data(show_spinner=False, max_entries=40)
+def dar_formato_excel(contenido, archivo):
+    """Tablas Excel reales (Ctrl+T), filtros, encabezados y anchuras.
+    No cambia los nombres de hoja, encabezados, datos ni ubicación de las firmas.
+    """
+    from openpyxl import load_workbook
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    libro=load_workbook(io.BytesIO(contenido))
+    base=os.path.basename(str(archivo)).lower()
+    fila_cabecera=2 if base=="productos_modificados.xlsx" else 6 if base in ("reporte_modificados.xlsx","desfase.xlsx") else 1
+    nombres_ocupados={n for h in libro.worksheets for n in h.tables}
+    contador=1
+    for h in libro.worksheets:
+        if h.max_row<fila_cabecera:
+            continue
+        encabezados=[h.cell(fila_cabecera,c).value for c in range(1,h.max_column+1)]
+        while encabezados and encabezados[-1] is None:
+            encabezados.pop()
+        if not encabezados or any(not isinstance(v,str) or not v.strip() for v in encabezados):
+            continue
+        if len({v.casefold() for v in encabezados})!=len(encabezados):
+            continue
+        ancho=len(encabezados)
+        final=h.max_row
+        # El informe de desfase tiene firmas después de una separación:
+        # quedan fuera de la tabla y se conservan exactamente.
+        if fila_cabecera==6:
+            final=fila_cabecera
+            for r in range(fila_cabecera+1,h.max_row+1):
+                if not any(h.cell(r,c).value is not None for c in range(1,ancho+1)):
+                    break
+                final=r
+        rango=f"A{fila_cabecera}:{get_column_letter(ancho)}{final}"
+        if final>fila_cabecera and not h.tables:
+            while f"TablaPremium{contador}" in nombres_ocupados:
+                contador+=1
+            nombre=f"TablaPremium{contador}"
+            nombres_ocupados.add(nombre)
+            t=Table(displayName=nombre,ref=rango)
+            t.tableStyleInfo=TableStyleInfo(name="TableStyleMedium3",showFirstColumn=False,
+                                           showLastColumn=False,showRowStripes=True,showColumnStripes=False)
+            h.add_table(t)
+        elif final==fila_cabecera and not h.tables:
+            # Una hoja sin registros conserva encabezados y filtros sin inventar una fila.
+            h.auto_filter.ref=rango
+        h.freeze_panes=f"A{fila_cabecera+1}"
+        h.sheet_view.showGridLines=False
+        h.row_dimensions[fila_cabecera].height=28
+        for c, encabezado in enumerate(encabezados,1):
+            celda=h.cell(fila_cabecera,c)
+            celda.font=Font(bold=True,color="FFFFFF")
+            celda.fill=PatternFill("solid",fgColor="A91B24")
+            celda.alignment=Alignment(vertical="center",wrap_text=True)
+            muestra=[len(str(h.cell(r,c).value or "")) for r in range(fila_cabecera+1,min(final,fila_cabecera+150)+1)]
+            medida=max([len(encabezado),12]+muestra)+3
+            letra=get_column_letter(c)
+            h.column_dimensions[letra].width=min(55,max(13,medida))
+            normal=limpio(encabezado).replace(" ","")
+            if "codigo" in normal or normal=="sku" or normal.startswith("id"):
+                # El tipo de celda se conserva; cuando ya es texto, se protege
+                # su visualización sin notación científica.
+                for r in range(fila_cabecera+1,final+1):
+                    v=h.cell(r,c)
+                    if isinstance(v.value,str):
+                        v.number_format="@"
+    resultado=io.BytesIO()
+    libro.save(resultado)
+    return resultado.getvalue()
+
+
+class DescargasExcel:
+    """Adaptador limitado a las descargas de esta app y sus pantallas originales."""
+    def __getattr__(self,nombre):
+        return getattr(_streamlit_original,nombre)
+
+    def text_area(self,label,*args,**kwargs):
+        if str(label).startswith(("Sucursales (","Sucursales o locales")):
+            return SUCURSAL_UNICA
+        return _streamlit_original.text_area(label,*args,**kwargs)
+
+    def selectbox(self,label,*args,**kwargs):
+        if str(label)=="Filtrar por sucursal":
+            return "Todas"
+        return _streamlit_original.selectbox(label,*args,**kwargs)
+
+    def download_button(self,label,data,file_name=None,mime=None,*args,**kwargs):
+        nombre=str(file_name or "")
+        es_csv=nombre.lower().endswith(".csv") or str(mime).split(";")[0]=="text/csv"
+        if es_csv:
+            # Las pantallas antiguas ofrecen CSV y Excel para el mismo listado.
+            # Se conserva un único botón cuando ya existe uno de Excel.
+            if nombre=="inventario_completo.csv" or nombre.startswith(("faltantes_","sobrantes_")):
+                return False
+        es_excel=nombre.lower().endswith(".xlsx") or mime==MIME_EXCEL
+        if es_csv or es_excel:
+            try:
+                if hasattr(data,"getvalue"):
+                    contenido=data.getvalue()
+                elif isinstance(data,str):
+                    contenido=data.encode("utf-8-sig")
+                else:
+                    contenido=bytes(data)
+                if es_csv:
+                    contenido=convertir_csv_excel(contenido)
+                    nombre=os.path.splitext(nombre or "datos.csv")[0]+".xlsx"
+                    if nombre.startswith("inventario_") and nombre!="inventario_completo.xlsx":
+                        nombre=nombre.replace("inventario_","detalle_",1)
+                    label=re.sub(r"(?i)\bCSV\b","Excel",label)
+                data=dar_formato_excel(contenido,nombre)
+                file_name=nombre
+                mime=MIME_EXCEL
+            except Exception:
+                # Nunca entregar CSV disfrazado de Excel. Si una descarga XLSX
+                # ya era válida, conserva el original aun si el formato falla.
+                if es_csv:
+                    _streamlit_original.warning("No se pudo preparar esta descarga en Excel.")
+                    return False
+                _streamlit_original.warning("El archivo Excel se descargará sin el formato de tabla.")
+        return _streamlit_original.download_button(label,data,file_name,mime,*args,**kwargs)
+
+
+# No se altera Streamlit globalmente ni se toca el código del paquete inventario.
+st=DescargasExcel()
+for _nombre_modulo,_modulo_descargas in list(sys.modules.items()):
+    if _nombre_modulo.startswith("inventario.pantallas.") and _modulo_descargas is not None:
+        if getattr(_modulo_descargas,"st",None) is not None:
+            _modulo_descargas.st=st
+
+
 for _k, _v in {"autenticado": False, "usuario": None, "pagina": "Precios", "gs_q": ""}.items():
     st.session_state.setdefault(_k, _v)
 
@@ -1992,6 +2230,7 @@ except Exception as exc:
 
 PAGINAS["Importar datos"] = ("Importar datos", pantalla_importar_unica)
 PAGINAS["Precios"] = ("Consulta de precios", pantalla_precios_actual)
+PAGINAS["Sesión"] = ("Conteo por sesión", pantalla_sesion_unica)
 
 # El escáner usa el mismo permiso que el conteo.
 if "Sesión" in permitidas:
