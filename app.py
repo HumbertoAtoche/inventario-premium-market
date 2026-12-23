@@ -1347,17 +1347,54 @@ def aviso_codigo_duplicado(codigo):
     if codigo in conflictos:
         st.warning("Este código tiene registros con datos distintos. Se muestra la última fila del catálogo; verifica el precio si existen diferencias.")
 
+def productos_duplicados_reales():
+    """Un producto repetido = mismo código de barras, SKU y nombre.
+    El reporte identifica identidades repetidas, no coincidencias solo por nombre.
+    El stock, precio y costo no definen la identidad y no se suman.
+    """
+    columnas = ["Código de barras", "SKU", "Producto", "Veces registrado", "Duplicados adicionales"]
+    raw = _cargar_inventario_original()
+    if raw.empty:
+        return pd.DataFrame(columns=columnas)
+    d = raw.copy()
+    d["_barras"] = d["CodigoBarras"].map(lambda x: limpiar_codigo(x).upper())
+    d["_sku"] = d["CodigoProducto"].map(lambda x: limpiar_codigo(x).upper())
+    d["_nombre"] = d["Producto"].map(lambda x: " ".join(limpio(str(x)).split()))
+    # Se exige una identidad verificable; si no hay barras, el SKU identifica
+    # el artículo. Un nombre igual por sí solo nunca es un duplicado.
+    d = d[d["_sku"].ne("") & d["_nombre"].ne("")].copy()
+    if d.empty:
+        return pd.DataFrame(columns=columnas)
+    grupos = ["_barras", "_sku", "_nombre"]
+    filas = []
+    for _, g in d.groupby(grupos, sort=False, dropna=False):
+        if len(g) < 2:
+            continue
+        r = g.iloc[-1]
+        filas.append({
+            "Código de barras": str(r["_barras"]),
+            "SKU": str(r["_sku"]),
+            "Producto": str(r["Producto"]),
+            "Veces registrado": int(len(g)),
+            "Duplicados adicionales": int(len(g)-1),
+        })
+    if not filas:
+        return pd.DataFrame(columns=columnas)
+    return pd.DataFrame(filas, columns=columnas).sort_values(
+        ["Producto","SKU","Código de barras"], key=lambda x:x.astype(str).str.casefold(), kind="stable"
+    ).reset_index(drop=True)
+
+
 def revisar_duplicados():
-    dup, conflictos = diagnostico_duplicados()
-    if dup.empty:
+    duplicados = productos_duplicados_reales()
+    if duplicados.empty:
+        st.caption("No hay productos duplicados con la misma identidad.")
         return
-    n=dup["Código efectivo"].nunique()
-    with st.expander(f"Revisar códigos repetidos ({n})",expanded=False):
-        st.info("Los productos repetidos cuentan una sola vez. Se utiliza la última fila del catálogo, sin sumar el stock ni eliminar registros. Los casos con datos distintos requieren revisión.")
-        cols=["Código efectivo","CodigoProducto","Producto","PrecioVenta","CostoUnitario","StockSistema","Registro utilizado","Datos distintos"]
-        st.dataframe(dup[cols],hide_index=True,use_container_width=True)
-        st.caption(f"{len(conflictos)} códigos con diferencias de producto, SKU, precio, costo o stock.")
-        st.download_button("Descargar duplicados (Excel)",excel({"Duplicados":dup[cols]}),file_name="duplicados_catalogo.xlsx",mime=MIME_EXCEL,key="pm_dup_xlsx")
+    with st.expander(f"Productos duplicados ({len(duplicados):,})", expanded=False):
+        st.caption("Mismo código de barras, SKU y nombre. Cada producto se muestra una sola vez; los registros adicionales indican cuántas copias sobran.")
+        st.dataframe(duplicados, hide_index=True, use_container_width=True)
+        st.download_button("Descargar duplicados (Excel)",excel({"Duplicados":duplicados}),
+                           file_name="duplicados_catalogo.xlsx",mime=MIME_EXCEL,key="pm_dup_xlsx")
 
 def leer_lista():
     """Vista del catálogo oficial en el formato que usan las pantallas existentes.
