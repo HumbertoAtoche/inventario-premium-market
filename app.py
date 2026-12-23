@@ -550,6 +550,147 @@ def pantalla_login_premium():
 
 
 
+@st.cache_resource
+def _cerrojo():
+    """Un solo candado compartido por todas las sesiones del servidor."""
+    return threading.Lock()
+
+
+def escribir_lista(lista):
+    with open(ruta_lista() + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(lista, f, ensure_ascii=False)
+    os.replace(ruta_lista() + ".tmp", ruta_lista())
+
+
+def codigo_actual(codigo, lista):
+    """Acepta el SKU o un código anterior y devuelve el código vigente."""
+    vistos = set()
+    while codigo not in lista["productos"] and codigo not in vistos:
+        vistos.add(codigo)
+        sku = next((k for k, e in lista.get("extras", {}).items() if e.get("sku", "").upper() == codigo), None)
+        codigo = sku or lista.get("alias", {}).get(codigo, codigo)
+    return codigo
+
+
+def datos_producto(codigo, lista):
+    nombre, precio = lista["productos"][codigo]
+    return {"codigo": codigo, "nombre": nombre, "precio": precio,
+            "categoria": lista.get("extras", {}).get(codigo, {}).get("categoria", "")}
+
+
+def guardar_producto(anterior, nuevo, nombre, precio, categoria):
+    """Devuelve un mensaje de error, o None si se guardó."""
+    with _cerrojo():
+        lista = leer_lista()
+        productos = lista["productos"]
+        extras = lista.setdefault("extras", {})
+        if not nuevo or not nombre:
+            return "El código y el nombre son obligatorios."
+        if nuevo != anterior and nuevo in productos:
+            return f"El código {nuevo} ya pertenece a «{productos[nuevo][0]}»."
+        antes = datos_producto(anterior, lista) if anterior in productos else {}
+        extra = extras.pop(anterior, {})
+        clave = extra.get("sku") or extra.setdefault("id", anterior)
+        if nuevo != anterior:
+            productos.pop(anterior, None)
+            lista.setdefault("alias", {})[anterior] = nuevo
+        productos[nuevo] = [nombre, precio]
+        extras[nuevo] = {**extra, "categoria": categoria}
+        ahora = datos_producto(nuevo, lista)
+        modificados = lista.setdefault("modificados", {})
+        previo = modificados.get(clave)
+        if previo:
+            antes = previo["despues"] if previo["hecho"] else previo["antes"]
+        if antes == ahora:
+            modificados.pop(clave, None)
+        else:
+            modificados[clave] = {"antes": antes, "despues": ahora, "hecho": False,
+                                  "fecha": ahora().strftime("%d/%m/%Y %H:%M"),
+                                  "usuario": str(st.session_state.usuario)}
+        escribir_lista(lista)
+
+
+def editor_producto(codigo):
+    lista = leer_lista()
+    existe = codigo in lista["productos"]
+    nombre, precio = lista["productos"].get(codigo, ["", 0.0])
+    extra = lista.get("extras", {}).get(codigo, {})
+    es_admin = bool({"Importar datos", "Configuración"} & set(permitidas))
+    # La versión en la clave refresca el formulario si el producto cambió.
+    version = hashlib.sha1(f"{codigo}|{nombre}|{precio}|{extra}".encode()).hexdigest()[:8]
+    with st.expander(f"Editar: {nombre}" if existe else f"Registrar el código {codigo}"):
+        with st.form(f"editar_{version}"):
+            n_nombre = st.text_input("Nombre y presentación (ej. Mazamorra 90 g)", nombre, key=f"n_{version}")
+            n_codigo = st.text_input("Código de barras", codigo, key=f"c_{version}")
+            n_categoria = st.text_input("Categoría", extra.get("categoria", ""), key=f"t_{version}")
+            n_precio = st.number_input("Precio (S/)", min_value=0.0, value=float(precio), step=0.10,
+                                       format="%.2f", disabled=not es_admin, key=f"r_{version}",
+                                       help="Solo un administrador puede cambiar el precio.")
+            if st.form_submit_button("Guardar cambios", type="primary", use_container_width=True):
+                error = guardar_producto(codigo, n_codigo.strip().upper(), n_nombre.strip(),
+                                         precio if not es_admin else round(n_precio, 4), n_categoria.strip())
+                if error:
+                    st.error(error)
+                else:
+                    st.session_state.aviso_edicion = "Producto guardado."
+                    st.rerun()
+
+
+ETIQUETAS = {"codigo": "Código de barras", "nombre": "Nombre", "precio": "Precio venta", "categoria": "Categoría"}
+COLUMNAS = ["N", "CODIGO BARRAS", "SKU", "PRODUCTO", "VOLUMEN(m²)", "PESO(Kg)", "CATEGORÍA", "SUBCATEGORÍA",
+            "PRECIO COMPRA", "PRECIO VENTA", "STOCK", "VENCIMIENTO", "CONTROL STOCK", "TIPO IMPUESTO"]
+
+
+def marcar(clave):
+    with _cerrojo():
+        lista = leer_lista()
+        lista["modificados"][clave]["hecho"] = st.session_state[f"h_{clave}"]
+        escribir_lista(lista)
+
+
+def pantalla_modificados():
+    titulo_simple("Productos modificados")
+    lista = leer_lista()
+    modificados = lista.get("modificados", {})
+    if not modificados:
+        st.info("Todavía no hay productos modificados.")
+        return
+    ver_todos = st.checkbox("Mostrar también los ya actualizados en facturación")
+    filas_excel = []
+    for clave, m in reversed(list(modificados.items())):
+        if m["hecho"] and not ver_todos:
+            continue
+        antes, despues = m["antes"], m["despues"]
+        extra = lista.get("extras", {}).get(despues["codigo"], {})
+        fila = {**extra.get("fila", {}), "N": len(filas_excel) + 1, "CODIGO BARRAS": despues["codigo"],
+                "SKU": extra.get("sku", ""), "PRODUCTO": despues["nombre"],
+                "CATEGORÍA": despues["categoria"], "PRECIO VENTA": despues["precio"]}
+        filas_excel.append([fila.get(c, "") for c in COLUMNAS])
+        with st.container(border=True):
+            st.text(f"{despues['nombre']}  |  SKU: {extra.get('sku') or 'sin SKU'}")
+            if not antes:
+                st.text(f"PRODUCTO NUEVO, código {despues['codigo']}")
+            for campo, etiqueta in ETIQUETAS.items():
+                if antes and antes[campo] != despues[campo]:
+                    st.text(f"{etiqueta}: {antes[campo] or '(vacío)'} → {despues[campo] or '(vacío)'}")
+            st.caption(f"{m['fecha']} por {m['usuario']}")
+            st.session_state[f"h_{clave}"] = m["hecho"]
+            st.checkbox("Ya lo actualicé en facturación", key=f"h_{clave}", on_change=marcar, args=(clave,))
+    if not filas_excel:
+        st.success("No queda nada pendiente.")
+        return
+    salida = io.BytesIO()
+    with pd.ExcelWriter(salida, engine="openpyxl") as libro:
+        pd.DataFrame(filas_excel, columns=COLUMNAS).to_excel(libro, index=False, startrow=1, sheet_name="productos")
+        libro.sheets["productos"]["A1"] = "LISTADO DE PRODUCTOS"
+    st.download_button("Descargar estos productos (Excel)", salida.getvalue(), file_name="productos_modificados.xlsx",
+                       use_container_width=True)
+    st.download_button("Descargar reporte para archivo (Excel)",
+                       excel_reporte({"Modificados": pd.DataFrame(filas_excel, columns=COLUMNAS)},
+                                     "Reporte de productos modificados"),
+                       file_name="reporte_modificados.xlsx", use_container_width=True)
+
+
 def pdf_etiquetas(etiquetas):
     """Etiquetas de 5 x 2 cm en A4. Recibe (nombre, precio, código, con_barras)."""
     from reportlab.graphics.barcode import code128
@@ -594,6 +735,74 @@ def pdf_etiquetas(etiquetas):
     return salida.getvalue()
 
 
+def agregar_etiquetas(codigos):
+    actuales = st.session_state.get("etq", [])
+    st.session_state.etq = list(dict.fromkeys(actuales + codigos))
+
+
+def marcar_precios(claves):
+    with _cerrojo():
+        lista = leer_lista()
+        for clave in claves:
+            lista["precios"][clave]["hecho"] = True
+        escribir_lista(lista)
+
+
+def imprimir_cambiados(codigos):
+    st.session_state.etq = codigos
+    ir("Etiquetas")
+
+
+def pantalla_cambios():
+    titulo_simple("Cambios de precio")
+    lista = leer_lista()
+    pendientes = {k: m for k, m in lista.get("precios", {}).items() if not m["hecho"]}
+    if not pendientes:
+        st.info("No hay cambios pendientes. Aparecen al subir un listado con precios distintos al anterior.")
+        return
+    filas = []
+    for clave, m in pendientes.items():
+        (costo_antes, venta_antes), (costo, venta) = m["antes"], m["ahora"]
+        sugerido, aviso = None, "Revisar"
+        if venta <= costo:
+            aviso = "Venta igual o menor al costo"
+        elif costo > costo_antes + 0.005 and venta <= venta_antes + 0.005:
+            aviso = "Costo mayor: revisar precio de venta"
+        elif abs(venta - venta_antes) >= 0.005:
+            aviso = "Precio de venta actualizado: imprimir etiqueta"
+        if costo > costo_antes + 0.005 and costo_antes > 0:
+            # Mismo porcentaje de ganancia que antes, redondeado hacia arriba a 10 céntimos.
+            objetivo = math.ceil(round(costo * venta_antes / costo_antes * 10, 4)) / 10
+            sugerido = objetivo if objetivo > venta + 0.005 else None
+        filas.append({"clave": clave, "Aviso": aviso, "Producto": m["nombre"], "Costo antes": costo_antes,
+                      "Costo ahora": costo, "Venta antes": venta_antes, "Venta ahora": venta,
+                      "Ganancia": venta - costo, "Venta sugerida": sugerido, "Revisado": False})
+    tabla = pd.DataFrame(filas).sort_values("Ganancia").set_index("clave")
+    dinero = {c: st.column_config.NumberColumn(format="S/ %.2f")
+              for c in ("Costo antes", "Costo ahora", "Venta antes", "Venta ahora", "Ganancia", "Venta sugerida")}
+    editada = st.data_editor(tabla, column_config=dinero, disabled=[c for c in tabla.columns if c != "Revisado"],
+                             hide_index=True, use_container_width=True)
+    revisados = list(editada.index[editada["Revisado"]])
+    st.button(f"Marcar como revisados ({len(revisados)})", on_click=marcar_precios, args=(revisados,),
+              disabled=not revisados)
+    cambiados = [m["codigo"] for m in pendientes.values()
+                 if abs(m["ahora"][1] - m["antes"][1]) >= 0.005 and m["codigo"] in lista["productos"]]
+    st.button(f"Imprimir etiquetas de los que cambiaron de venta ({len(cambiados)})", type="primary",
+              on_click=imprimir_cambiados, args=(cambiados,), disabled=not cambiados)
+
+
+@st.cache_data(show_spinner="Preparando las etiquetas...", max_entries=4)
+def pdf_completo(etiquetas):
+    return pdf_etiquetas(etiquetas)
+
+
+def alternar_etiqueta(codigo):
+    if st.session_state[f"ck_{codigo}"]:
+        agregar_etiquetas([codigo])
+    else:
+        st.session_state.etq = [c for c in st.session_state.etq if c != codigo]
+
+
 def vista_etiqueta(nombre, precio, codigo):
     barras = ""
     try:
@@ -611,6 +820,73 @@ def vista_etiqueta(nombre, precio, codigo):
             f'{barras}<div style="font-size:.6rem;line-height:1.2">{html.escape(codigo)}</div></div>')
 
 
+def pantalla_etiquetas():
+    titulo_simple("Etiquetas de góndola")
+    lista = leer_lista()
+    productos = lista["productos"]
+    if not productos:
+        st.info("Primero sube el listado de productos en «Cotizaciones».")
+        return
+    st.session_state.etq = [c for c in st.session_state.get("etq", []) if c in productos]
+    con_barras = st.checkbox("Incluir código de barras", value=True, key="etq_barras")
+    todas = tuple((v[0], v[1], k, con_barras) for k, v in sorted(productos.items(), key=lambda x: x[1][0].casefold())
+                  if v[1] > 0)
+    with st.expander(f"Todas las etiquetas ({len(todas)}, {math.ceil(len(todas) / 56)} hojas)"):
+        if st.checkbox("Preparar PDF completo", key="etq_pdf_completo", disabled=not todas):
+            try:
+                st.download_button("Descargar todas las etiquetas (PDF)", pdf_completo(todas),
+                                   file_name="todas_las_etiquetas.pdf", mime="application/pdf",
+                                   use_container_width=True)
+            except ImportError:
+                st.error("No se pudo generar el PDF. Contacte al administrador.")
+    pendientes = [m["despues"]["codigo"] for m in lista.get("modificados", {}).values() if not m["hecho"]]
+    pendientes = [c for c in pendientes if c in productos]
+    st.button(f"Agregar los modificados ({len(pendientes)})", on_click=agregar_etiquetas,
+              args=(pendientes,), disabled=not pendientes)
+    palabras = limpio(st.text_input("Buscar por nombre o código", key="etq_buscar")).split()
+    visibles = [k for k, v in productos.items()
+                if all(p in limpio(f"{v[0]} {k} {lista.get('extras', {}).get(k, {}).get('sku', '')}") for p in palabras)]
+    if not visibles:
+        st.warning("No hay productos con esa búsqueda.")
+    paginas = max(1, (len(visibles) + 11) // 12)
+    st.session_state.etq_pag = min(st.session_state.get("etq_pag", 1), paginas)
+    pagina = st.number_input(f"Página (de {paginas})", 1, paginas, key="etq_pag")
+    en_pagina = visibles[(pagina - 1) * 12:pagina * 12]
+    a, b = st.columns(2)
+    a.button("Marcar toda la página", on_click=agregar_etiquetas, args=(en_pagina,), use_container_width=True)
+    b.button("Quitar todas las marcas", on_click=st.session_state.update, kwargs={"etq": []},
+             use_container_width=True)
+    for inicio in range(0, len(en_pagina), 3):
+        for columna, k in zip(st.columns(3), en_pagina[inicio:inicio + 3]):
+            nombre, precio = productos[k]
+            with columna.container(border=True):
+                st.markdown(vista_etiqueta(nombre, precio, k), unsafe_allow_html=True)
+                st.session_state[f"ck_{k}"] = k in st.session_state.etq
+                st.checkbox("Imprimir", key=f"ck_{k}", on_change=alternar_etiqueta, args=(k,))
+    elegidos = st.session_state.etq
+    if not elegidos:
+        st.caption("Marca los productos que quieras imprimir.")
+        return
+    st.subheader(f"Para imprimir: {len(elegidos)}")
+    st.caption("Tamaño de cada etiqueta: 5 cm de ancho x 2 cm de alto (56 por hoja A4).")
+    tabla = st.data_editor(
+        pd.DataFrame([(productos[k][0], productos[k][1], 1, True) for k in elegidos],
+                     columns=["Producto", "Precio", "Copias", "Código de barras"]),
+        column_config={"Copias": st.column_config.NumberColumn(min_value=1, max_value=100, step=1, required=True)},
+        disabled=["Producto", "Precio"], hide_index=True, use_container_width=True,
+        key="tabla_etq_" + hashlib.sha1("|".join(elegidos).encode()).hexdigest()[:8])
+    etiquetas = [(productos[k][0], productos[k][1], k, bool(barras))
+                 for k, copias, barras in zip(elegidos, tabla["Copias"], tabla["Código de barras"])
+                 for _ in range(int(copias))]
+    try:
+        pdf = pdf_etiquetas(etiquetas)
+    except ImportError:
+        st.error("No se pudo generar el PDF. Contacte al administrador.")
+        return
+    st.download_button(f"Descargar {len(etiquetas)} etiquetas (PDF)", pdf, file_name="etiquetas.pdf",
+                       mime="application/pdf", type="primary", use_container_width=True)
+
+
 PLANTILLA = [
     "NOMBRE PRODUCTO*", "PRECIO DE VENTA*", "CÓDIGO DE BARRAS(1)", "PRECIO DE COMPRA", "ALMACEN(2)",
     "CONTROL STOCK(3)", "CANTIDAD(4)", "SKU(5)", "UNIDAD MEDIDA(6)", "TIPO IMPUESTO(7)", "TIPO PRODUCTO(8)",
@@ -618,6 +894,40 @@ PLANTILLA = [
     "PRECIO EMPAQUE DIGEMID(12)", "UNIDAD MEDIDA-2(13)", "CANTIDAD-2(14)", "PRECIO DE VENTA-2(15)",
     "UNIDAD MEDIDA-3(16)", "CANTIDAD-3(17)", "PRECIO DE VENTA-3(18)", "SUBCATEGORÍA(19)", "CÓDIGO SUNAT(20)",
     "REFERENCIA(21)"]
+
+
+def resumir(entradas, lista):
+    """Une las lecturas: código -> [unidades buenas, unidades vencidas, vencimiento más próximo]."""
+    resumen = {}
+    for codigo, cantidad, *resto in entradas:
+        vencido, fecha, vencidas = resto + [False, "", 0][len(resto):]
+        r = resumen.setdefault(codigo_actual(codigo, lista), [0, 0, ""])
+        r[1 if vencido else 0] += cantidad
+        r[1] += vencidas
+        if fecha and not vencido:
+            r[2] = min(r[2] or fecha, fecha)
+    return resumen
+
+
+def archivos_conteo(lista):
+    rutas = [os.path.join(BASE_DIR, n) for n in lista.get("conteos", [])]
+    return [r for r in rutas if os.path.isfile(r)]
+
+
+def registrar_conteo(ruta):
+    with _cerrojo():
+        lista = leer_lista()
+        nombre = os.path.basename(ruta)
+        if nombre not in lista.setdefault("conteos", []):
+            lista["conteos"].append(nombre)
+            escribir_lista(lista)
+
+
+def reiniciar_inventario():
+    with _cerrojo():
+        for ruta in archivos_conteo(leer_lista()):
+            os.replace(ruta, f"{ruta}.{ahora().strftime('%Y%m%d%H%M%S')}.bak")
+    st.session_state.confirmar_cierre = False
 
 
 def excel(hojas):
@@ -628,586 +938,466 @@ def excel(hojas):
     return salida.getvalue()
 
 
-# Integración sobre las tablas originales. Los archivos JSON antiguos son solo
-# históricos; no se migran automáticamente ni se escriben desde estas pantallas.
-from inventario import servicios as sv
-from inventario.contexto import tabla
-from inventario.pantallas import importar as pantalla_importar_mod
-from inventario.nucleo import importadores as imp
-from inventario.utilidades import limpiar_codigo, sonido_confirmacion
-
-def limpio(texto):
-    return "".join(x for x in unicodedata.normalize("NFD", str(texto).casefold()) if not unicodedata.combining(x))
-
-def clave(p):
-    return (str(p.get("Sucursal", "")).strip().casefold(),
-            limpiar_codigo(p.get("CodigoBarras", "")) or limpiar_codigo(p.get("CodigoProducto", "")) or str(p.get("Producto", "")).strip())
-
-def catalogo():
-    return sv.cargar_inventario()
-
-def sucursal_catalogo(prefijo):
-    d = catalogo()
-    if d.empty:
-        st.info("No hay productos disponibles. La única carga está en Ajustes → Importar datos.")
-        return d
-    suc = sorted(d.Sucursal.unique().tolist())
-    elegida = st.selectbox("Sucursal", suc, key=prefijo+"_suc") if len(suc)>1 else suc[0]
-    if len(suc)==1:
-        st.caption("Sucursal: "+elegida)
-    return sv.inventario_de_sucursal(d, elegida).reset_index(drop=True)
-
-def buscar(d, texto):
-    if not texto.strip() or d.empty:
-        return d.iloc[:0]
-    q = limpio(texto).strip()
-    exactos = d[d.CodigoBarras.map(limpio).eq(q) | d.CodigoProducto.map(limpio).eq(q)]
-    if not exactos.empty:
-        return exactos
-    contenido = d[["Producto","CodigoBarras","CodigoProducto","Marca","Descripcion","Categoria"]].fillna("").astype(str).agg(" ".join, axis=1).map(limpio)
-    return d[contenido.map(lambda x: all(t in x for t in q.split()))]
-
-def lector(prefijo):
-    with st.expander("Usar cámara"):
-        if st.checkbox("Activar cámara", key=prefijo+"_cam"):
-            try:
-                from streamlit_qrcode_scanner import qrcode_scanner
-                r = qrcode_scanner(key=prefijo+"_scanner")
-                if r and r != st.session_state.get(prefijo+"_ultimo_scan"):
-                    st.session_state[prefijo+"_ultimo_scan"] = r
-                    st.session_state[prefijo+"_q"] = str(r)
-            except Exception:
-                st.warning("La cámara no está disponible; utiliza el lector físico o escribe el código.")
-    return st.text_input("Buscar o escanear código", key=prefijo+"_q", placeholder="Nombre, SKU o código de barras")
-
-def seleccionar(d, texto, prefijo):
-    m = buscar(d, texto)
-    if m.empty:
-        if texto.strip():
-            st.warning("No se encontró el producto en esta sucursal.")
-        return None
-    if len(m)>1:
-        st.caption(f"{len(m)} coincidencias; selecciona el producto exacto.")
-        m = m.head(100)
-        i = st.selectbox("Producto", m.index.tolist(), format_func=lambda i: f"{m.loc[i,'Producto']} · {m.loc[i,'CodigoBarras'] or m.loc[i,'CodigoProducto']}", key=prefijo+"_sel")
-        p = m.loc[i].to_dict()
-    else:
-        p = m.iloc[0].to_dict()
-    if sum(clave(r)==clave(p) for r in d.to_dict("records")) != 1:
-        st.error("Código duplicado en la sucursal. Corrige el catálogo en Ajustes.")
-        return None
-    return p
-
-def pantalla_precios_unificada():
-    titulo_simple("Precios y cotizaciones")
-    d = sucursal_catalogo("pm_precio")
-    if d.empty: return
-    if st.button("Actualizar catálogo", key="pm_ref_precio"):
-        sv.cargar_inventario.clear()
-        st.rerun()
-    p = seleccionar(d, lector("pm_precio"), "pm_precio")
-    scope = (empresa_id(), str(st.session_state.usuario.get("Usuario")), str(d.iloc[0].Sucursal))
-    carritos = st.session_state.setdefault("pm_carritos", {})
-    carrito = carritos.setdefault(scope, {})
-    actuales = {}
-    for r in d.to_dict("records"):
-        k = clave(r)
-        actuales[k] = r if k not in actuales else None
-    if p:
-        st.markdown(f'<div class="etiqueta"><h2>{html.escape(p["Producto"])}</h2><div class="precio"><small>S/</small>{p["PrecioVenta"]:,.2f}</div>{html.escape(str(p["Unidad"] or ""))} · {html.escape(str(p["Descripcion"] or ""))}</div>', unsafe_allow_html=True)
-        st.caption(f'Código: {p["CodigoBarras"] or p["CodigoProducto"]}')
-        if st.button("Sumar a la cotización", key="pm_add_quote"):
-            k = clave(p)
-            carrito[k] = carrito.get(k, 0)+1
-            token = hashlib.sha1(repr((scope,k)).encode()).hexdigest()[:16]
-            st.session_state["pm_cant"+token] = carrito[k]
-    if carrito:
-        st.subheader("Cotización")
-        filas = []
-        for k, n in list(carrito.items()):
-            r = actuales.get(k)
-            token = hashlib.sha1(repr((scope,k)).encode()).hexdigest()[:16]
-            if r is None:
-                st.warning(f"El código {k[1]} ya no está disponible o es ambiguo.")
-                if st.button("Quitar código "+k[1], key="pm_del"+token):
-                    del carrito[k]; st.rerun()
-                continue
-            a,b = st.columns([3,1])
-            n = a.number_input(r["Producto"], min_value=1, value=int(n), step=1, key="pm_cant"+token)
-            carrito[k] = n
-            if b.button("Quitar", key="pm_del"+token):
-                del carrito[k]; st.session_state.pop("pm_cant"+token,None); st.rerun()
-            filas.append({"Código":k[1],"Producto":r["Producto"],"Cantidad":n,"Precio unitario":float(r["PrecioVenta"]),"Total":round(n*r["PrecioVenta"],2),"Sucursal":r["Sucursal"]})
-        df = pd.DataFrame(filas)
-        if not df.empty:
-            st.dataframe(df,hide_index=True,use_container_width=True)
-            st.metric("Total",f"S/ {df.Total.sum():,.2f}")
-            if len(filas)==len(carrito):
-                st.download_button("Descargar cotización (Excel)",excel({"Cotización":df}),file_name="cotizacion.xlsx")
-        if st.button("Nueva cotización",key="pm_nueva_coti"):
-            carrito.clear()
-            for k in list(st.session_state):
-                if str(k).startswith("pm_cant"): st.session_state.pop(k,None)
-            st.rerun()
-        st.caption("Los importes se recalculan con el catálogo oficial; el Excel conserva los precios de la cotización emitida.")
-
-def pantalla_etiquetas():
-    titulo_simple("Etiquetas")
-    d = sucursal_catalogo("pm_etq")
-    if d.empty: return
-    q = st.text_input("Buscar productos",key="pm_etq_busca")
-    m = buscar(d,q) if q else d
-    if m.empty: return
-    registros = {}
-    for r in m.to_dict("records"):
-        k = clave(r)
-        if k not in registros: registros[k]=r
-    elegidos = st.multiselect("Productos para imprimir",list(registros),format_func=lambda k:f"{registros[k]['Producto']} · S/ {registros[k]['PrecioVenta']:,.2f}",key="pm_etq_sel")
-    n = st.number_input("Copias por producto",min_value=1,max_value=100,value=1)
-    barras = st.checkbox("Incluir código de barras",value=True)
-    etiquetas=[]
-    for i in elegidos:
-        r = registros[i]
-        cod = str(r["CodigoBarras"] or r["CodigoProducto"])
-        if not cod or sum(clave(x)==clave(r) for x in d.to_dict("records"))!=1:
-            st.error("Código inexistente o duplicado: "+str(r["Producto"])); return
-        etiquetas.extend([(str(r["Producto"]),float(r["PrecioVenta"]),cod,barras)]*n)
-    if etiquetas:
-        r=etiquetas[0]
-        st.markdown(vista_etiqueta(*r[:3]),unsafe_allow_html=True)
-        st.download_button("Descargar etiquetas PDF (5 × 2 cm)",pdf_etiquetas(etiquetas),file_name="etiquetas.pdf",mime="application/pdf")
-
-def refrescar_conteo():
-    for fn in (sv.cargar_sesiones,sv.cargar_conteos,sv.cargar_conteos_zona,sv.cargar_zonas,sv.cargar_control_reconteos,sv.cargar_no_localizados):
-        fn.clear()
-    for k in ("sesiones","conteos","conteos_zona","zonas","reconteos","no_localizados"):
-        t=tabla(k)
-        if hasattr(t,"_invalidar"): t._invalidar()
-
-def universo(s):
-    return sv.inventario_de_sucursal(sv.universo_sesion(s["IdSesion"],s["Sucursal"]),s["Sucursal"]).reset_index(drop=True)
-
-def previo_conteo(s,p,zona):
-    return sv.ultimo_conteo_zona(s["IdSesion"],zona,p) if zona else sv.ultimo_conteo_producto(s["IdSesion"],p)
-
-def version(r):
-    return None if r is None else tuple(str(r.get(k,"")) for k in ("FechaHora","Usuario","StockFisico","Observacion","IdRegistro"))
-
-def vencimiento(r):
-    if not r: return (0.0, "")
-    m=re.search(r"\[PM_VENC:([0-9.]+)\|([0-9-]*)\]",str(r.get("Observacion","")))
-    return (float(m[1]),m[2]) if m else (None,"")
-
-def guardar_oficial(s,p,zona,esperado,accion,cantidad,vencidas,fecha,motivo,metodo):
-    u=st.session_state.usuario
-    if not permisos.tiene(u,"contar"): raise ValueError("Sin permiso para contar.")
-    if not math.isfinite(cantidad) or not math.isfinite(vencidas) or not 0<=vencidas<=cantidad:
-        raise ValueError("Cantidades inválidas: vencidos no puede superar el total.")
-    with backend()._cerrojo:
-        refrescar_conteo()
-        actual=sv.obtener_sesion_abierta()
-        if not actual or actual["IdSesion"]!=s["IdSesion"]: raise ValueError("La sesión ya no está activa; vuelve a seleccionarla.")
-        d=universo(actual); matches=[r for r in d.to_dict("records") if clave(r)==clave(p)]
-        if len(matches)!=1: raise ValueError("Producto fuera del universo o duplicado.")
-        p=matches[0]
-        if zona!=st.session_state.get("zona_activa","") or (zona and not sv.zona_usuario(actual,u)):
-            raise ValueError("Zona no asignada o finalizada.")
-        anterior=previo_conteo(actual,p,zona)
-        if version(anterior)!=esperado: raise ValueError("Otro conteo cambió la cantidad. Vuelve a consultar antes de guardar.")
-        if anterior and accion not in ("Sumar","Reemplazar"): raise ValueError("Selecciona sumar o reemplazar.")
-        if anterior and not motivo.strip(): raise ValueError("Indica el motivo de la corrección.")
-        if anterior and accion=="Sumar":
-            if sv.solicitud_pendiente(actual["IdSesion"],p): raise ValueError("Hay un reconteo pendiente: verifica el total y usa Reemplazar.")
-            v,f=vencimiento(anterior)
-            if v is None: raise ValueError("El conteo anterior no clasifica vencidos. Verifica el total y usa Reemplazar.")
-            cantidad+=float(anterior["StockFisico"]); vencidas+=v
-            fecha=min([x for x in (fecha,f) if x],default="")
-        obs=f"[PM_VENC:{vencidas:g}|{fecha}] "+(f"{accion}: " if anterior else "")+motivo.strip()
-        if zona:
-            sv.guardar_conteo_zona(actual,u,p,cantidad,metodo,obs,anterior is not None)
-        else:
-            sv.guardar_conteo(actual,u,p,cantidad,metodo,obs,anterior is not None)
-        sv.cargar_resumenes.clear()
-    return cantidad
-
-def limpiar_conteo():
-    for k in ("producto_pendiente","codigo_pendiente","reconteo_activo","pm_cont_q","pm_cont_ultimo_scan","pm_cont_cam","pm_form_context","pm_version_ctx","pm_version","pm_cantidad","pm_vencidas","pm_fecha","pm_motivo","pm_accion","pm_confirm","pm_metodo","pm_nl"):
-        st.session_state.pop(k,None)
-
-def pantalla_conteo_unificado():
-    titulo_simple("Conteo con lector / manual")
-    s=sv.obtener_sesion_abierta()
-    if not s:
-        st.info("Abre una sesión oficial antes de contar.")
-        if permisos.tiene(st.session_state.usuario,"sesiones"):
-            st.button("Ir a Sesión",on_click=ir,args=("Sesión",))
-        return
-    u=st.session_state.usuario
-    if st.session_state.get("pm_zona_sesion") != s["IdSesion"]:
-        st.session_state["zona_activa"] = ""
-        st.session_state["pm_zona_sesion"] = s["IdSesion"]
-    zona=st.session_state.get("zona_activa","")
-    d=universo(s)
-    m=sv.metricas_cobertura(s["IdSesion"],s["Sucursal"])
-    st.caption(f'{s["NombreSesion"]} · {s["Sucursal"]} · {zona or "General"} · {m["contados"]}/{m["total"]} productos')
-    st.caption("Se usa la fotografía del catálogo al abrir esta sesión; las cargas posteriores aplican a nuevas sesiones.")
-    st.progress(min(1,m["cobertura"]/100))
-    st.button("Gestionar zonas",on_click=ir,args=("Zonas",))
-    if zona and not sv.zona_usuario(s,u):
-        st.error("Zona finalizada o no asignada. Selecciona una zona válida."); return
-    if st.session_state.pop("pm_guardado",False): st.success("Conteo guardado en la sesión oficial.")
-    pendiente=st.session_state.get("producto_pendiente")
-    if pendiente:
-        candidatos=[r for r in d.to_dict("records") if clave(r)==clave(pendiente)]
-        p=candidatos[0] if len(candidatos)==1 else None
-        if not p:
-            st.warning("El producto solicitado no pertenece al universo de la sesión.")
-            st.button("Volver",on_click=limpiar_conteo); return
-    else:
-        p=seleccionar(d,lector("pm_cont"),"pm_cont")
-    ciego=sv.conteo_ciego_usuario(u)
-    if p:
-        previo=previo_conteo(s,p,zona)
-        ctx=(s["IdSesion"],zona,clave(p))
-        if st.session_state.get("pm_form_context")!=ctx:
-            for k in ("pm_cantidad","pm_vencidas","pm_fecha","pm_motivo","pm_accion","pm_confirm","pm_metodo","pm_nl"): st.session_state.pop(k,None)
-            st.session_state.pm_form_context=ctx
-        st.subheader(p["Producto"])
-        st.caption(f'{p["CodigoBarras"] or p["CodigoProducto"]} · {p["Unidad"]}')
-        if not ciego: st.caption(f'Stock de referencia: {p["StockSistema"]:g}')
-        solicitada=sv.solicitud_pendiente(s["IdSesion"],p)
-        if previo:
-            st.warning("Producto ya contado. El historial se conservará.")
-            if not ciego: st.write(f'Último conteo: {float(previo["StockFisico"]):g}')
-            puede_sumar=not solicitada and vencimiento(previo)[0] is not None and not ciego
-            opciones=["Sumar","Reemplazar"] if puede_sumar else ["Reemplazar"]
-            if not puede_sumar: st.caption("Se requiere verificar el total (reconteo pendiente, conteo ciego o vencidos no clasificados).")
-            accion=st.radio("¿Cómo registrar?",opciones,key="pm_accion",index=len(opciones)-1,horizontal=True)
-        else: accion="Nuevo"
-        # El token de versión se conserva desde la apertura del formulario.
-        if st.session_state.get("pm_version_ctx")!=ctx:
-            st.session_state.pm_version_ctx=ctx
-            st.session_state.pm_version=version(previo)
-        with st.form("pm_conteo_form"):
-            cantidad=st.number_input("Cantidad física (incluye vencidos)",min_value=0.0,step=1.0,value=0.0,key="pm_cantidad")
-            vencidas=st.number_input("Unidades vencidas incluidas",min_value=0.0,step=1.0,value=0.0,key="pm_vencidas")
-            fecha=st.date_input("Próximo vencimiento (opcional)",value=None,key="pm_fecha")
-            metodo=st.selectbox("Método",["Escáner","Búsqueda manual","Código manual"],key="pm_metodo")
-            motivo=st.text_input("Motivo de corrección" if previo else "Observación (opcional)",key="pm_motivo")
-            confirmado=st.checkbox("Confirmo que verifiqué físicamente la cantidad (incluido cero)",key="pm_confirm")
-            guardar=st.form_submit_button("Guardar conteo",type="primary")
-        if guardar:
-            try:
-                if not confirmado: raise ValueError("Confirma la verificación física.")
-                if fecha and fecha<hoy(): raise ValueError("La fecha de próximo vencimiento no puede ser anterior a hoy.")
-                guardar_oficial(s,p,zona,st.session_state.pm_version,accion,cantidad,vencidas,fecha.isoformat() if fecha else "",motivo,metodo)
-                st.session_state.pm_guardado=True
-                st.session_state.pop("pm_version_ctx",None)
-                limpiar_conteo(); st.rerun()
-            except ValueError as ex: st.error(str(ex))
-        if st.button("Cancelar / volver a buscar",key="pm_cancelar",on_click=limpiar_conteo):
-            st.session_state.pop("pm_version_ctx",None); st.rerun()
-        if not previo and not zona:
-            with st.expander("Producto no localizado"):
-                motivo_nl=st.text_input("Dónde se buscó / motivo",key="pm_nl")
-                if st.button("Registrar no localizado",key="pm_nl_go"):
-                    with backend()._cerrojo:
-                        refrescar_conteo()
-                        a=sv.obtener_sesion_abierta()
-                        if not a or a["IdSesion"]!=s["IdSesion"] or previo_conteo(a,p,""):
-                            st.error("La sesión o el conteo cambió."); return
-                        try:
-                            sv.registrar_no_localizado(a,p,motivo_nl)
-                        except ValueError as exc:
-                            st.error(str(exc)); return
-                    limpiar_conteo(); st.rerun()
-    if not ciego:
-        con=sv.cargar_conteos()
-        ult=sv.conteos_vigentes(con[con.IdSesion.astype(str)==str(s["IdSesion"])])
-        if not ult.empty:
-            st.subheader("Últimos 5 productos contados")
-            st.dataframe(ult.tail(5)[["Producto","StockFisico","Usuario","FechaHora"]].iloc[::-1],hide_index=True,use_container_width=True)
-
-def detalle_cierre(s):
-    d=sv.cargar_conteos()
-    d=sv.conteos_vigentes(d[d.IdSesion.astype(str)==str(s["IdSesion"])])
-    u={clave(r):r for r in universo(s).to_dict("records")}
-    z=sv.cargar_conteos_zona()
-    z=z[z.IdSesion.astype(str)==str(s["IdSesion"])]
-    filas=[]
-    for r in d.to_dict("records"):
-        p=u.get(clave(r),{})
-        v,f=vencimiento(r)
-        if r["MetodoConteo"]=="Por zonas":
-            ult={}
-            for zz in z.to_dict("records"):
-                if clave(zz)==clave(r): ult[zz["Zona"]]=vencimiento(zz)
-            vs=list(ult.values())
-            v=sum(x[0] for x in vs) if vs and all(x[0] is not None for x in vs) else None
-            f=min([x[1] for x in vs if x[1]],default="")
-        filas.append({"Código":clave(r)[1],"Producto":r["Producto"],"Stock sistema":r["StockSistema"],"Físico":r["StockFisico"],"Vencidos":v,"No vencidos":r["StockFisico"]-v if v is not None else None,"Próximo vencimiento":f,"Faltante":max(-r["Diferencia"],0),"Sobrante":max(r["Diferencia"],0),"Costo unitario":r["CostoUnitario"],"Precio venta":p.get("PrecioVenta"),"SKU":r["CodigoProducto"],"Barras":r["CodigoBarras"],"Sucursal":r["Sucursal"],"Categoría":r["Categoria"],"Unidad":p.get("Unidad","")})
-    return pd.DataFrame(filas)
-
 def pantalla_cierre():
     titulo_simple("Cierre de inventario")
-    sesiones=sv.cargar_sesiones()
-    if sesiones.empty: st.info("No existen sesiones oficiales."); return
-    opciones={f'{r.NombreSesion} · {r.IdSesion}':r.IdSesion for r in sesiones.itertuples()}
-    seleccion=st.selectbox("Sesión",list(opciones),index=len(opciones)-1,key="pm_cierre_sesion")
-    ident=opciones[seleccion]
-    s=sesiones[sesiones.IdSesion==ident].iloc[-1].to_dict()
-    resumen=sv.calcular_resumen(ident)
-    a,b,c=st.columns(3)
-    a.metric("Contados",resumen["ProductosContados"]); b.metric("Pendientes",resumen["ProductosPendientes"]); c.metric("Cobertura",f'{resumen["CoberturaInventario"]:.1f}%')
-    st.caption("Solo los productos verificados generan diferencias. Los pendientes no son faltantes.")
-    df=detalle_cierre(s)
-    if not df.empty:
-        base=st.radio("Valorizar a",["Costo unitario","Precio venta"],horizontal=True)
-        df["Monto faltante"]=df.Faltante*df[base]
-        df["Monto sobrante"]=df.Sobrante*df[base]
-        df["Valor vencido"]=df.Vencidos*df[base]
-        a,b,c=st.columns(3)
-        a.metric("Faltantes",f'S/ {df["Monto faltante"].sum():,.2f}')
-        b.metric("Sobrantes",f'S/ {df["Monto sobrante"].sum():,.2f}')
-        c.metric("Vencidos clasificados",f'S/ {df["Valor vencido"].sum():,.2f}')
-        if df.Vencidos.isna().any(): st.warning("Algunos conteos históricos no clasifican vencidos; se muestran sin dato, no como cero.")
-        st.dataframe(df,hide_index=True,use_container_width=True)
-        hojas={"Detalle":df,"Resumen":pd.DataFrame([resumen])}
-        with st.expander("Simulación de desfase y reparto"):
-            compensar=st.checkbox("Compensar faltantes con sobrantes",key="pm_compensar")
-            desfase=max(0,float(df["Monto faltante"].sum())-(float(df["Monto sobrante"].sum()) if compensar else 0))
-            st.metric("Desfase simulado",f"S/ {desfase:,.2f}")
-            st.caption("Simulación referencial: no genera descuentos de nómina ni movimientos de stock.")
-            nombres=st.text_area("Trabajadores (uno por línea)",key="pm_reparto")
-            trabajadores=[n.strip() for n in nombres.splitlines() if n.strip()]
-            if trabajadores:
-                centimos=round(desfase*100)
-                entero,resto=divmod(centimos,len(trabajadores))
-                reparto=pd.DataFrame({"Trabajador":trabajadores,"Importe simulado":[(entero+(i<resto))/100 for i in range(len(trabajadores))]})
-                st.dataframe(reparto,hide_index=True,use_container_width=True)
-                hojas["Simulación"]=reparto
-        st.download_button("Descargar reporte de cierre",excel_reporte(hojas,"Cierre oficial de inventario"),file_name="cierre.xlsx")
-        st.caption("La plantilla externa se prepara solo con productos verificados y clasificados. Revisa impuestos y campos que tu sistema de ventas exige antes de importar.")
-        filas=[]
-        for r in df.dropna(subset=["No vencidos","Precio venta"]).to_dict("records"):
-            f=dict.fromkeys(PLANTILLA,"")
-            f.update({"NOMBRE PRODUCTO*":r["Producto"],"PRECIO DE VENTA*":r["Precio venta"],"CÓDIGO DE BARRAS(1)":r["Barras"],"PRECIO DE COMPRA":r["Costo unitario"],"ALMACEN(2)":r["Sucursal"],"CANTIDAD(4)":r["No vencidos"],"SKU(5)":r["SKU"],"UNIDAD MEDIDA(6)":r["Unidad"],"CATEGORIA(9)":r["Categoría"],"FECHA VENCIMIENTO(9)":r["Próximo vencimiento"].replace("-","/")})
-            filas.append(f)
-        if filas:
-            st.download_button("Descargar plantilla externa (Excel)",excel({"Campos":pd.DataFrame(filas,columns=PLANTILLA)}),file_name="importar_productos.xlsx")
-    if s["Estado"]=="ABIERTA":
-        st.button("Ir a Sesión para confirmar cierre",on_click=ir,args=("Sesión",))
-
-def pantalla_panel():
-    if sv.conteo_ciego_usuario(st.session_state.usuario):
-        titulo_simple("Panel de inventario")
-        s=sv.obtener_sesion_abierta()
-        if s:
-            m=sv.metricas_cobertura(s["IdSesion"],s["Sucursal"])
-            st.metric("Productos verificados",m["contados"])
-            st.metric("Pendientes",m["pendientes"])
-            st.progress(min(1,m["cobertura"]/100))
-        else: st.info("No hay sesión activa.")
+    lista = leer_lista()
+    entradas = []
+    for ruta in archivos_conteo(lista):
+        with open(ruta, encoding="utf-8") as f:
+            entradas += json.load(f)["hist"]
+    conteo = resumir(entradas, lista)
+    if not conteo:
+        st.info("Todavía no hay productos contados en «Conteo con lector».")
         return
-    pantalla_inicio()
-    s=sv.obtener_sesion_abierta()
-    if s and permisos.tiene(st.session_state.usuario,"resultados"):
-        d=detalle_cierre(s)
-        if not d.empty:
-            fechas=pd.to_datetime(d["Próximo vencimiento"],errors="coerce")
-            limite=pd.Timestamp(hoy()+datetime.timedelta(days=30))
-            proximos=d[fechas.notna() & fechas.le(limite)]
-            a,b=st.columns(2)
-            a.metric("Productos por vencer (30 días)",len(proximos))
-            b.metric("Unidades vencidas clasificadas",f'{d.Vencidos.sum():g}')
-            if not proximos.empty:
-                with st.expander("Vencimientos registrados en esta sesión"):
-                    st.dataframe(proximos[["Producto","Próximo vencimiento","Vencidos"]],hide_index=True,use_container_width=True)
+    st.caption(f"Stock comparado con el listado subido el {lista['fecha']}. "
+               "Incluye los conteos de todos los usuarios.")
+    completo = st.checkbox("El inventario fue completo: lo no escaneado cuenta como faltante")
+    base = st.radio("Valorizar el desfase a", ["Precio de venta", "Precio de compra"], horizontal=True)
+    compensar = st.checkbox("Restar los sobrantes del desfase")
+
+    detalle, plantilla = [], []
+    codigos = list(conteo) + ([k for k in lista["productos"] if k not in conteo] if completo else [])
+    desconocidos = [k for k in conteo if k not in lista["productos"]]
+    for k in codigos:
+        if k not in lista["productos"]:
+            continue
+        nombre, venta = lista["productos"][k]
+        extra = lista.get("extras", {}).get(k, {})
+        fila = extra.get("fila", {})
+        buenos, vencidos, fecha = conteo.get(k, [0, 0, ""])
+        stock = pd.to_numeric(fila.get("STOCK"), errors="coerce")
+        stock = 0 if pd.isna(stock) else max(float(stock), 0)
+        compra = a_precio(fila.get("PRECIO COMPRA", ""))
+        precio = venta if base == "Precio de venta" else compra
+        # Lo vencido que se retiró no es faltante.
+        faltante = max(stock - buenos - vencidos, 0)
+        sobrante = max(buenos + vencidos - stock, 0)
+        detalle.append({"Código": k, "Producto": nombre, "Stock sistema": stock, "Contado": buenos,
+                        "Vencidos": vencidos, "Faltante": faltante, "Sobrante": sobrante,
+                        "Monto faltante": round(faltante * precio, 2), "Monto sobrante": round(sobrante * precio, 2),
+                        "Valor vencido": round(vencidos * precio, 2)})
+        if not fecha:
+            try:
+                fecha = datetime.datetime.strptime(fila.get("VENCIMIENTO", ""), "%d-%m-%Y").date().isoformat()
+            except ValueError:
+                fecha = ""
+        impuesto = fila.get("TIPO IMPUESTO", "").lower()
+        nueva = dict.fromkeys(PLANTILLA, "")
+        nueva.update({
+            "NOMBRE PRODUCTO*": nombre, "PRECIO DE VENTA*": venta,
+            "CÓDIGO DE BARRAS(1)": "" if k == extra.get("sku", "").upper() else k,
+            "PRECIO DE COMPRA": compra,
+            "CONTROL STOCK(3)": "no" if fila.get("CONTROL STOCK", "").lower() == "no" else "si",
+            "CANTIDAD(4)": int(buenos) if float(buenos).is_integer() else buenos,
+            "SKU(5)": extra.get("sku", ""),
+            "TIPO IMPUESTO(7)": next((n for t, n in (("exonerado", 20), ("inafecto", 30), ("gravado", 10))
+                                      if t in impuesto), ""),
+            "TIPO PRODUCTO(8)": 1, "CATEGORIA(9)": extra.get("categoria", ""),
+            "FECHA VENCIMIENTO(9)": fecha.replace("-", "/"), "SUBCATEGORÍA(19)": fila.get("SUBCATEGORÍA", "")})
+        plantilla.append(nueva)
+
+    tabla = pd.DataFrame(detalle)
+    if tabla.empty:
+        st.warning("Los códigos contados no están en la lista. Regístralos en «Conteo con lector».")
+        return
+    faltante, sobrante = tabla["Monto faltante"].sum(), tabla["Monto sobrante"].sum()
+    desfase = max(faltante - sobrante, 0) if compensar else faltante
+    a, b, c = st.columns(3)
+    a.metric("Desfase a descontar", f"S/ {desfase:,.2f}")
+    b.metric("Vencidos (no se descuenta)", f"S/ {tabla['Valor vencido'].sum():,.2f}")
+    c.metric("Sobrantes", f"S/ {sobrante:,.2f}")
+    if desconocidos:
+        st.warning(f"{len(desconocidos)} códigos no están en la lista y no se incluyen: "
+                   + ", ".join(desconocidos[:10]))
+    sin_contar = len([k for k in lista["productos"] if k not in conteo])
+    if not completo and sin_contar:
+        st.warning(f"{sin_contar} productos no se han escaneado y no entran en este cálculo.")
+    st.dataframe(tabla, hide_index=True, use_container_width=True)
+
+    nombres = st.text_area("Trabajadores que asumen el desfase (uno por línea)", key="trabajadores")
+    trabajadores = [n.strip() for n in nombres.splitlines() if n.strip()]
+    reparto = pd.DataFrame({"Trabajador": trabajadores,
+                            "Descuento": round(desfase / len(trabajadores), 2) if trabajadores else []})
+    if trabajadores:
+        st.dataframe(reparto, hide_index=True, use_container_width=True)
+    st.download_button("Descargar reporte de desfase (Excel)", excel_reporte({"Detalle": tabla, "Descuento": reparto.assign(Firma="")},
+                                     "Reporte de desfase de inventario", firmas=True),
+                       file_name="desfase.xlsx", use_container_width=True)
+    st.download_button("Descargar plantilla para el sistema (Excel)",
+                       excel({"Campos": pd.DataFrame(plantilla, columns=PLANTILLA)}),
+                       file_name="importar_productos.xlsx", type="primary", use_container_width=True)
+    st.divider()
+    confirmar = st.checkbox("Ya descargué el reporte y la plantilla", key="confirmar_cierre")
+    st.button("Empezar un inventario nuevo", on_click=reiniciar_inventario, disabled=not confirmar)
+
+
+def validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy):
+    """Devuelve una lectura válida o un mensaje de error, sin tocar el almacenamiento."""
+    codigo = str(codigo or "").strip().upper()
+    if not codigo:
+        return None, "Ingresa o escanea un código de barras."
+    cantidad, vencidas = int(cantidad), int(vencidas)
+    if cantidad < 1 or vencidas < 0 or vencidas > cantidad:
+        return None, "Las vencidas no pueden ser más que el total. No se agregó."
+    buenas = cantidad - vencidas
+    if buenas and vence and vence < hoy:
+        return None, "Esa fecha ya pasó. Pon esas unidades como vencidas. No se agregó."
+    return [codigo, buenas, False, vence.isoformat() if vence and buenas else "", vencidas], None
+
+
+def pantalla_escaner():
+    """Conteo con lector. Se guarda en un archivo aparte; no toca el inventario de la app."""
+    titulo_simple("Conteo con lector")
+    clave = hashlib.sha1(f"{empresa_id()}|{st.session_state.usuario}".encode()).hexdigest()[:16]
+    ruta = os.path.join(BASE_DIR, f"escaner_{clave}.json")
+
+    def leer():
+        if not os.path.isfile(ruta):
+            return []
+        with open(ruta, encoding="utf-8") as f:
+            return json.load(f)["hist"]
+
+    def modificar(cambio):
+        # Releer antes de escribir evita pisar lecturas hechas desde otro dispositivo.
+        with _cerrojo():
+            hist = leer()
+            cambio(hist)
+            with open(ruta + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"hist": hist}, f, ensure_ascii=False)
+            os.replace(ruta + ".tmp", ruta)
+
+    if os.path.isfile(ruta):
+        registrar_conteo(ruta)
+    lista = leer_lista()
+    nombres = {k: v[0] for k, v in lista["productos"].items()}
+    if "aviso_edicion" in st.session_state:
+        st.success(st.session_state.pop("aviso_edicion"))
+
+    prefijo = f"esc_{clave}_"
+    campos = {"codigo": "", "cantidad": 1, "vencidas": 0, "vence": None}
+    # Restablecer únicamente después de guardar correctamente. Al fallar una
+    # validación los campos siguen llenos y se pueden corregir.
+    if st.session_state.pop(prefijo + "limpiar", False):
+        for campo, valor in campos.items():
+            st.session_state[prefijo + campo] = valor
+    for campo, valor in campos.items():
+        st.session_state.setdefault(prefijo + campo, valor)
+    if st.session_state.pop(prefijo + "guardado", False):
+        st.success("Conteo guardado.")
+    with st.form("escaneo", clear_on_submit=False):
+        codigo = st.text_input("Código de barras", placeholder="Escribe el código o usa tu lector",
+                               key=prefijo + "codigo")
+        cantidad = st.number_input("Cantidad total encontrada", min_value=1, step=1,
+                                   key=prefijo + "cantidad")
+        vencidas = st.number_input("De ellas, ¿cuántas están vencidas?", min_value=0, step=1,
+                                   key=prefijo + "vencidas")
+        vence = st.date_input("Vencimiento de las que se quedan (opcional)", value=None, format="DD/MM/YYYY",
+                              min_value=datetime.date(2020, 1, 1), max_value=datetime.date(2045, 12, 31),
+                              key=prefijo + "vence")
+        enviado = st.form_submit_button("Agregar", type="primary", use_container_width=True)
+    if enviado:
+        entrada, error = validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy())
+        if error:
+            st.error(error)
+        else:
+            modificar(lambda h: h.append(entrada))
+            # La lectura ya quedó guardada; limpiar antes de registrar su ruta
+            # evita repetirla si la siguiente operación falla.
+            st.session_state[prefijo + "limpiar"] = True
+            st.session_state[prefijo + "guardado"] = True
+            registrar_conteo(ruta)
+            st.rerun()
+
+    hist = leer()
+    resumen = resumir(hist, lista)
+    totales = {c: r[0] for c, r in resumen.items()}
+    if not totales:
+        return
+
+    ultimo, cant, *resto = hist[-1]
+    ultimo = codigo_actual(ultimo, lista)
+    vencido, _, retiradas = resto + [False, "", 0][len(resto):]
+    if vencido:  # lecturas guardadas con la versión anterior
+        cant, retiradas = 0, cant
+    nombre = nombres.get(ultimo)
+    mensaje = f"{nombre or ultimo}: +{cant} buenas, {retiradas} vencidas (total bueno {totales[ultimo]})"
+    if nombres and nombre is None:
+        st.error(f"Código no encontrado en la lista. {mensaje}")
+    else:
+        st.success(mensaje)
+    if st.button("Deshacer último", use_container_width=True):
+        modificar(lambda h: h and h.pop())
+        st.rerun()
+
+    editor_producto(ultimo)
+
+    st.subheader("Últimos registros")
+    tarjetas = []
+    for lectura in reversed(hist[-5:]):
+        codigo_lectura, unidades, *datos = lectura
+        cod_actual = codigo_actual(codigo_lectura, lista)
+        es_vencida, _, retiradas = datos + [False, "", 0][len(datos):]
+        buenas, malas = (0, unidades) if es_vencida else (unidades, retiradas)
+        nombre_lectura = nombres.get(cod_actual) or cod_actual
+        tarjetas.append(
+            '<div class="premium-lectura">'
+            f'<div><strong>{html.escape(str(nombre_lectura))}</strong>'
+            f'<span>{html.escape(str(cod_actual))}</span></div>'
+            f'<div class="premium-unidades"><b>{int(buenas)}</b> buenas'
+            + (f'<span>{int(malas)} vencidas</span>' if malas else '')
+            + '</div></div>'
+        )
+    st.markdown('<div class="premium-lecturas">' + ''.join(tarjetas) + '</div>', unsafe_allow_html=True)
+
+    def fila(cod, total):
+        e = lista.get("extras", {}).get(cod, {})
+        stock = pd.to_numeric(e.get("fila", {}).get("STOCK"), errors="coerce")
+        return (cod, e.get("sku", ""), nombres.get(cod, "NO ENCONTRADO" if nombres else ""), total,
+                stock, resumen[cod][1], total + resumen[cod][1] - stock, "/".join(reversed(resumen[cod][2].split("-"))))
+
+    filas = pd.DataFrame([fila(c, t) for c, t in reversed(list(totales.items()))],
+                         columns=["Código", "SKU", "Producto", "Cantidad", "Stock sistema", "Vencidos", "Diferencia", "Vence"])
+    st.dataframe(filas, hide_index=True, use_container_width=True)
+    st.download_button("Descargar conteo (CSV)", filas.to_csv(index=False).encode("utf-8-sig"),
+                       file_name="conteo.csv", mime="text/csv", use_container_width=True)
+    if st.checkbox("Quiero borrar este conteo") and st.button("Borrar conteo"):
+        modificar(lambda h: h.clear())
+        st.rerun()
+
 
 def ruta_lista():
-    return os.path.join(BASE_DIR,"lista_"+hashlib.sha1(str(empresa_id()).encode()).hexdigest()[:16]+".json")
+    return os.path.join(BASE_DIR, "lista_" + hashlib.sha1(str(empresa_id()).encode()).hexdigest()[:16] + ".json")
 
-def pantalla_historial():
-    titulo_simple("Historial anterior")
-    if permisos.rol_de(st.session_state.usuario)!="ADMIN":
-        st.warning("Solo administradores pueden descargar históricos locales."); return
-    st.caption("Archivos antiguos de cotizaciones, cambios, modificados y lector. Solo lectura; no se suman a las sesiones sin conciliación.")
-    ruta=ruta_lista()
-    if not os.path.isfile(ruta): st.info("No hay catálogo histórico local en este servidor."); return
-    with open(ruta,"rb") as f: contenido=f.read()
-    st.download_button("Descargar catálogo e historial anterior",contenido,file_name=os.path.basename(ruta),mime="application/json")
-    datos=json.loads(contenido)
-    for n in datos.get("conteos",[]):
-        if not re.fullmatch(r"escaner_[a-f0-9]{16}\.json",str(n)): continue
-        import glob
-        for r in sorted(glob.glob(os.path.join(BASE_DIR,n)) + glob.glob(os.path.join(BASE_DIR,n+".*.bak"))):
-            if os.path.isfile(r):
-                with open(r,"rb") as f: st.download_button("Descargar "+os.path.basename(r),f.read(),file_name=os.path.basename(r),key="pm_hist_"+os.path.basename(r))
 
-# Se conserva el importador nativo y se impide el reemplazo total para mantener
-# el catálogo y el alcance por sucursal. Una actualización registra cambios de precio.
-_original_escribir = getattr(imp.escribir_productos,"_pm_original",imp.escribir_productos)
-def escribir_catalogo_oficial(datos,df,modo="agregar_nuevos"):
-    u=st.session_state.usuario
-    if not permisos.tiene(u,"importar"): raise ValueError("Sin permiso para importar.")
-    if modo=="reemplazar": raise ValueError("Usa Actualizar para conservar los productos e históricos.")
-    if len(permisos.filtrar_sucursales(df,u))!=len(df): raise ValueError("El archivo contiene sucursales no autorizadas.")
-    with backend()._cerrojo:
-        sv.cargar_inventario.clear()
-        antes={clave(r):r for r in catalogo().to_dict("records")}
-        df=df.copy()
-        # Las columnas opcionales no mapeadas no deben borrar información existente.
-        for i,r in df.iterrows():
-            previo=antes.get(clave(r))
-            if previo:
-                for campo in ("CodigoProducto","CodigoBarras","Descripcion","Categoria","Marca","Unidad","Estado","StockMinimo"):
-                    if st.session_state.get("imp_p_map_"+campo)=="(no usar)":
-                        df.at[i,campo]=previo[campo]
-        res=_original_escribir(datos,df,modo)
-        sv.cargar_inventario.clear()
-        despues={clave(r):r for r in catalogo().to_dict("records")}
-        cambios=[]
-        for k,r in despues.items():
-            if k in antes and antes[k]["PrecioVenta"]!=r["PrecioVenta"]:
-                cambios.append([ahora().strftime("%Y-%m-%d %H:%M:%S"),u["Usuario"],u["NombreCompleto"],"CAMBIO_PRECIO_OFICIAL",json.dumps({"Sucursal":r["Sucursal"],"Código":k[1],"Producto":r["Producto"],"Antes":float(antes[k]["PrecioVenta"]),"Después":float(r["PrecioVenta"])},ensure_ascii=False),""])
-        if cambios:
-            try:
-                tabla("auditoria").append_rows(cambios,value_input_option="RAW")
-                sv.cargar_auditoria.clear()
-            except Exception:
-                st.warning("Catálogo actualizado; no se pudo guardar la bitácora de cambios de precio.")
-        return res
-escribir_catalogo_oficial._pm_original=_original_escribir
-imp.escribir_productos=escribir_catalogo_oficial
-for alias in ("precio compra","precio de compra"):
-    if alias not in imp.CAMPOS_PRODUCTO["CostoUnitario"]: imp.CAMPOS_PRODUCTO["CostoUnitario"].append(alias)
+def leer_lista():
+    try:
+        with open(ruta_lista(), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"fecha": "", "productos": {}}
 
-# Reutiliza la validación nativa, pero exige los tres datos económicos para
-# evitar que una lista parcial ponga existencias o precios en cero.
-_original_convertir = getattr(imp.convertir_productos, "_pm_original", imp.convertir_productos)
-def convertir_catalogo(df,mapeo,sucursal_defecto="Principal",offset=2):
-    requeridos = ("StockSistema","CostoUnitario","PrecioVenta")
-    faltan = [c for c in requeridos if not mapeo.get(c)]
-    if faltan:
-        from inventario.nucleo.esquemas import HEADERS_INVENTARIO
-        return pd.DataFrame(columns=HEADERS_INVENTARIO), [{"fila":0,"problema":"Mapea stock, costo y precio de venta: "+", ".join(faltan)}], []
-    completos = pd.Series(True,index=df.index)
-    for c in requeridos:
-        completos &= df[mapeo[c]].fillna("").astype(str).str.strip().ne("")
-    if not completos.all():
-        from inventario.nucleo.esquemas import HEADERS_INVENTARIO
-        return pd.DataFrame(columns=HEADERS_INVENTARIO), [{"fila":int(i)+offset,"problema":"Stock, costo y precio requieren valor explícito (0 si corresponde)."} for i in df.index[~completos]], []
-    return _original_convertir(df,mapeo,sucursal_defecto,offset)
-convertir_catalogo._pm_original = _original_convertir
-imp.convertir_productos = convertir_catalogo
 
-def pantalla_importar_unificada():
-    titulo_simple("Importar datos")
-    st.caption("Única entrada del catálogo: precios, cotizaciones, etiquetas y nuevas sesiones se alimentan aquí. Incluye stock, costo y precio en cada actualización.")
-    a,b=st.tabs(["Productos","Ventas"])
-    with a: pantalla_importar_mod.bloque_importar_productos(permitir_reemplazar=False)
-    with b: pantalla_importar_mod.bloque_importar_ventas()
+def limpio(texto):
+    return "".join(x for x in unicodedata.normalize("NFD", texto.casefold()) if not unicodedata.combining(x))
 
-def pantalla_cambios():
-    titulo_simple("Cambios de precio")
-    d=sv.cargar_auditoria()
-    filas=[]
-    for r in d[d.Accion=="CAMBIO_PRECIO_OFICIAL"].to_dict("records"):
-        try: filas.append({"Fecha":r["FechaHora"],"Usuario":r["Usuario"],**json.loads(r["Detalle"])})
-        except (ValueError,TypeError): pass
-    if filas:
-        df=permisos.filtrar_sucursales(pd.DataFrame(filas),st.session_state.usuario)
-        st.dataframe(df,hide_index=True,use_container_width=True)
-        st.download_button("Descargar cambios",excel({"Cambios":df}),file_name="cambios.xlsx")
-    else: st.info("Los cambios de precio nuevos aparecerán aquí.")
 
-# Corrección puntual de la pestaña original: Streamlit rechaza opciones
-# predeterminadas que no existen en una sesión concreta.
-from inventario.pantallas import resultados as resultados_mod
-from inventario.ui.componentes import kpi
-from inventario.utilidades import exportar_excel
+def a_precio(texto):
+    t = re.sub(r"(?i)s/\.?", "", str(texto))
+    t = re.sub(r"[^0-9.,]", "", t)
+    if "," in t and "." in t:  # el último separador es el decimal
+        miles = "." if t.rfind(",") > t.rfind(".") else ","
+        t = t.replace(miles, "")
+    elif re.fullmatch(r"[1-9]\d{0,2}(,\d{3})+", t):  # 1,250
+        t = t.replace(",", "")
+    try:
+        return float(t.replace(",", "."))
+    except ValueError:
+        return 0.0
 
-def _tab_pendientes_compatible():
-    sesiones = sv.cargar_sesiones()
-    if sesiones.empty:
-        st.info("Todavía no existen sesiones.")
+
+def leer_tabla(archivo):
+    if not archivo.name.lower().endswith(".csv"):
+        return pd.read_excel(archivo, dtype=str).fillna("")
+    crudo = archivo.getvalue()
+    try:
+        texto = crudo.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        texto = crudo.decode("latin-1")
+    encabezado = texto.split("\n", 1)[0]
+    separador = max(";,\t|", key=encabezado.count)
+    return pd.read_csv(io.StringIO(texto), sep=separador, dtype=str).fillna("")
+
+
+def leer_sistema(tabla):
+    """Reconoce el «listado de productos» del sistema. Devuelve None si es otro formato."""
+    matriz = [list(tabla.columns)] + tabla.values.tolist()
+    for i, encabezado in enumerate(matriz[:5]):
+        if {"CODIGO BARRAS", "SKU", "PRODUCTO", "PRECIO VENTA"} <= set(map(str, encabezado)):
+            break
+    else:
+        return None
+    productos, extras = {}, {}
+    for valores in matriz[i + 1:]:
+        f = {str(c): str(v).strip() for c, v in zip(encabezado, valores)}
+        codigo = (f["CODIGO BARRAS"] or f["SKU"]).upper()
+        if codigo and f["PRODUCTO"]:
+            productos[codigo] = [f["PRODUCTO"], a_precio(f["PRECIO VENTA"])]
+            extras[codigo] = {"sku": f["SKU"], "categoria": f.get("CATEGORÍA", ""), "fila": f}
+    return productos, extras
+
+
+def registrar_precios(lista, productos, extras):
+    """Anota los cambios de costo o de venta respecto al listado anterior."""
+    def precios(extra):
+        fila = extra.get("fila", {})
+        return a_precio(fila.get("PRECIO COMPRA", "")), a_precio(fila.get("PRECIO VENTA", ""))
+
+    previos = {e.get("sku") or k: precios(e) for k, e in lista.get("extras", {}).items() if e.get("fila")}
+    cambios = lista.setdefault("precios", {})
+    for codigo, extra in extras.items():
+        clave = extra.get("sku") or codigo
+        if clave not in previos:
+            continue
+        ahora, antes = precios(extra), previos[clave]
+        if all(abs(x - y) < 0.005 for x, y in zip(ahora, antes)):
+            continue
+        entrada = cambios.get(clave)
+        if entrada and not entrada["hecho"]:
+            antes = entrada["antes"]  # compara con lo último que se revisó
+        if all(abs(x - y) < 0.005 for x, y in zip(ahora, antes)):
+            cambios.pop(clave, None)
+            continue
+        cambios[clave] = {"codigo": codigo, "nombre": productos[codigo][0], "antes": list(antes),
+                          "ahora": list(ahora), "fecha": ahora().strftime("%d/%m/%Y"), "hecho": False}
+
+
+def aplicar_lista(productos, extras=None):
+    """Guarda la lista nueva sin perder las modificaciones pendientes."""
+    with _cerrojo():
+        lista = leer_lista()
+        registrar_precios(lista, productos, extras or {})
+        lista.update(fecha=ahora().strftime("%d/%m/%Y"), productos=productos, extras=extras or {})
+        for clave, m in lista.get("modificados", {}).items():
+            if m["hecho"]:
+                continue
+            d = m["despues"]
+            actual = next((k for k, e in lista["extras"].items() if e.get("sku") == clave), None)
+            actual = actual or next((k for k in (d["codigo"], m["antes"].get("codigo")) if k in productos), None)
+            if actual:
+                nuevo = datos_producto(actual, lista)
+                if not m["antes"]:
+                    m["hecho"] = True  # el producto nuevo ya está en el sistema
+                    continue
+                # Solo se conserva lo que se editó aquí; el resto viene del listado nuevo.
+                editados = [c for c in d if d[c] != m["antes"][c]]
+                if all(nuevo[c] == d[c] for c in editados):
+                    m["hecho"] = True  # el sistema ya trae el cambio
+                    continue
+                m["antes"] = nuevo
+                d = m["despues"] = {**nuevo, **{c: d[c] for c in editados}}
+            extra = lista["extras"].pop(actual, {"id": clave})
+            productos.pop(actual, None)
+            productos[d["codigo"]] = [d["nombre"], d["precio"]]
+            lista["extras"][d["codigo"]] = {**extra, "categoria": d["categoria"]}
+        escribir_lista(lista)
+
+
+def cargar_lista(abierto):
+    with st.expander("Actualizar lista de precios (Excel o CSV)", expanded=abierto):
+        archivo = st.file_uploader("Archivo con código, nombre y precio", type=["xlsx", "csv"])
+        if not archivo:
+            return
+        try:
+            tabla = leer_tabla(archivo)
+        except Exception:
+            st.error("No se pudo leer el archivo. Verifique que sea un Excel o CSV válido.")
+            return
+        sistema = leer_sistema(tabla)
+        if sistema:
+            st.success(f"Formato de tu sistema reconocido: {len(sistema[0])} productos.")
+            if st.button("Usar esta lista", type="primary"):
+                aplicar_lista(*sistema)
+                st.session_state.aviso = f"{len(sistema[0])} productos cargados."
+                st.rerun()
+            return
+        cols = list(tabla.columns)
+        elegir = lambda t, i: st.selectbox(t, cols, index=min(i, len(cols) - 1))
+        cod, nom, pre = elegir("Columna del código", 0), elegir("Columna del nombre", 1), elegir("Columna del precio", 2)
+
+        filas = [(str(a).strip().upper(), str(b).strip(), a_precio(p))
+                 for a, b, p in zip(tabla[cod], tabla[nom], tabla[pre])]
+        validas = [f for f in filas if f[0] and f[2] > 0]
+        productos = {a: [b, p] for a, b, p in validas}
+        if not productos:
+            st.error("No encontré precios válidos. Revisa las columnas elegidas.")
+            return
+
+        st.caption(f"Vista previa: {len(productos)} productos, {len(filas) - len(validas)} filas omitidas.")
+        st.dataframe(pd.DataFrame(validas[:10], columns=["Código", "Producto", "Precio"]),
+                     hide_index=True, use_container_width=True)
+        repetidos = pd.Series([f[0] for f in validas])
+        repetidos = repetidos[repetidos.duplicated()].unique()
+        if len(repetidos):
+            st.warning(f"{len(repetidos)} códigos repetidos (se usará la última fila): "
+                       + ", ".join(repetidos[:10]))
+
+        if st.button("Usar esta lista", type="primary"):
+            aplicar_lista(productos)
+            st.session_state.aviso = f"{len(productos)} productos cargados."
+            st.rerun()
+
+
+def cambiar_cantidad(codigo):
+    st.session_state.coti[codigo] = int(st.session_state[f"q_{codigo}"])
+
+
+def quitar(codigo):
+    st.session_state.coti.pop(codigo, None)
+
+
+def pantalla_caja():
+    titulo_simple("Cotizaciones")
+    lista = leer_lista()
+    productos = lista["productos"]
+    puede_cargar = bool({"Importar datos", "Configuración"} & set(permitidas))
+    if "aviso" in st.session_state:
+        st.success(st.session_state.pop("aviso"))
+    if not productos:
+        st.info("Todavía no hay lista de precios. Un administrador debe cargarla.")
+        if puede_cargar:
+            cargar_lista(True)
         return
-    ids = sesiones["IdSesion"].astype(str).iloc[::-1].tolist()
-    seleccion = st.selectbox("Sesión a revisar (abierta o histórica)", ids, key="pend_sesion")
-    ses = sesiones[sesiones["IdSesion"].astype(str) == seleccion].iloc[0]
-    d = sv.estado_cobertura(seleccion, ses["Sucursal"])
-    m = sv.metricas_cobertura(seleccion, ses["Sucursal"])
-    st.progress(m["cobertura"]/100 if m["total"] else 0, text=f"Cobertura: {m['cobertura']:.1f}%")
-    c1,c2,c3,c4 = st.columns(4)
-    with c1: kpi("Esperados", str(m["total"]))
-    with c2: kpi("Verificados", str(m["contados"]))
-    with c3: kpi("Pendientes", str(m["pendientes"]))
-    with c4: kpi("Exactitud", f"{m['exactitud']:.1f}%")
-    if not d.empty:
-        st.caption(f"Ceros verificados: {m['ceros']} · No localizados: {m['no_localizados']} (continúan pendientes)")
-        filtro_estado = st.multiselect("Estados", sorted(d["EstadoVerificacion"].unique()), default=[x for x in ("PENDIENTE", "NO LOCALIZADO") if x in set(d["EstadoVerificacion"])])
-        texto = st.text_input("Buscar nombre, código, marca o categoría", key="buscar_pendientes")
-        cats = sorted([str(x) for x in d["Categoria"].dropna().unique() if str(x).strip()])
-        categorias = st.multiselect("Categorías", cats, key="cats_pendientes")
-        solo_cero = st.checkbox("Solo productos con stock sistema cero", value=False)
-        vista = d[d["EstadoVerificacion"].isin(filtro_estado)] if filtro_estado else d.iloc[0:0]
-        if categorias: vista = vista[vista["Categoria"].isin(categorias)]
-        if solo_cero: vista = vista[vista["StockSistema"] == 0]
-        if texto.strip():
-            mask = pd.Series(False, index=vista.index)
-            for col in ["Producto", "CodigoProducto", "CodigoBarras", "Marca", "Categoria"]:
-                mask |= vista[col].astype(str).str.contains(re.escape(texto.strip()), case=False, na=False)
-            vista = vista[mask]
-        columnas = ["Producto", "CodigoProducto", "CodigoBarras", "Categoria", "Marca", "Sucursal", "StockSistema", "EstadoVerificacion"]
-        st.caption(f"Mostrando {len(vista):,} productos · No se ocultan los de stock cero")
-        st.dataframe(vista[columnas], use_container_width=True, hide_index=True)
-        st.download_button("📊 Descargar lista filtrada (Excel)", data=exportar_excel({"Cobertura":vista[columnas]}), file_name=f"cobertura_{seleccion}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
-        pendientes = d[d["EstadoVerificacion"].isin(["PENDIENTE", "NO LOCALIZADO"])]
-        st.download_button("📊 Descargar TODOS los pendientes (Excel)", data=exportar_excel({"Pendientes":pendientes[columnas]}), file_name=f"pendientes_completos_{seleccion}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
-    if sv.cargar_universo()["IdSesion"].astype(str).eq(seleccion).sum() == 0:
-        st.warning("Sesión anterior a esta actualización: cobertura estimada con el catálogo actual; no existe fotografía histórica.")
 
+    with st.form("buscar", clear_on_submit=True):
+        texto = st.text_input("Escanea o escribe y pulsa Enter").strip()
+        if st.form_submit_button("Buscar", type="primary", use_container_width=True) and texto:
+            st.session_state.consulta = texto
+            st.session_state.pop("elegido", None)
 
-resultados_mod._tab_pendientes = _tab_pendientes_compatible
+    consulta = st.session_state.get("consulta", "")
+    halladas = []
+    if codigo_actual(consulta.upper(), lista) in productos:
+        halladas = [codigo_actual(consulta.upper(), lista)]
+    elif consulta:
+        palabras = limpio(consulta).split()
+        halladas = [k for k, v in productos.items() if all(p in limpio(v[0] + " " + k) for p in palabras)]
+        if not halladas:
+            st.warning(f"Sin resultados para «{consulta}».")
 
-# El servicio original registra conteos con USER_ENTERED. En Sheets eso puede
-# convertir códigos con ceros iniciales; RAW conserva exactamente el código.
-_hoja_original = getattr(sv.obtener_hoja, "_pm_original", sv.obtener_hoja)
-class _ConteoRaw:
-    def __init__(self, hoja): self.hoja = hoja
-    def __getattr__(self, nombre): return getattr(self.hoja, nombre)
-    def append_row(self, fila, value_input_option=None, **kwargs):
-        return self.hoja.append_row(fila, value_input_option="RAW", **kwargs)
+    coti = st.session_state.setdefault("coti", {})
+    elegido = st.session_state.get("elegido") or (halladas[0] if halladas else None)
+    izquierda, derecha = st.columns([3, 2])
+    if elegido in productos:
+        nombre, precio = productos[elegido]
+        with izquierda:
+            st.markdown(f'<div class="etiqueta"><h2>{html.escape(nombre)}</h2>'
+                        f'<div class="precio"><small>S/</small>{precio:,.2f}</div>'
+                        f'Código: {html.escape(elegido)}</div>', unsafe_allow_html=True)
+            if st.button("Sumar a la cotización", use_container_width=True):
+                coti[elegido] = coti.get(elegido, 0) + 1
+    with derecha:
+        if len(halladas) > 1:
+            for k in halladas[:6]:
+                st.button(f"{productos[k][0]}  |  S/ {productos[k][1]:,.2f}", key=f"p_{k}",
+                          on_click=st.session_state.update, kwargs={"elegido": k}, use_container_width=True)
+            if len(halladas) > 6:
+                st.caption(f"Hay {len(halladas)} resultados. Escribe algo más para afinar.")
+        validos = {k: n for k, n in coti.items() if k in productos}
+        if validos:
+            st.subheader("Cotización")
+            for k, n in validos.items():
+                st.write(f"{productos[k][0]}: S/ {n * productos[k][1]:,.2f}")
+                col_cant, col_quitar = st.columns([2, 1])
+                st.session_state[f"q_{k}"] = n
+                col_cant.number_input("Cantidad", min_value=1, step=1, key=f"q_{k}",
+                                      on_change=cambiar_cantidad, args=(k,), label_visibility="collapsed")
+                col_quitar.button("Quitar", key=f"x_{k}", on_click=quitar, args=(k,), use_container_width=True)
+            st.metric("Total", f"S/ {sum(n * productos[k][1] for k, n in validos.items()):,.2f}")
+            st.button("Nueva cotización", on_click=coti.clear, use_container_width=True)
 
-def _hoja_conteo_raw(k):
-    h = _hoja_original(k)
-    return _ConteoRaw(h) if k == "conteos" else h
-_hoja_conteo_raw._pm_original = _hoja_original
-sv.obtener_hoja = _hoja_conteo_raw
-
-from inventario.pantallas import conteo as conteo_mod
-_crear_original=getattr(conteo_mod.crear_sesion,"_pm_original",conteo_mod.crear_sesion)
-def crear_sesion_autorizada(nombre,sucursal,usuario,observacion=""):
-    suc=permisos.sucursales_usuario(usuario)
-    if not permisos.tiene(usuario,"sesiones") or (suc is not None and sucursal.strip().casefold() not in {x.casefold() for x in suc}):
-        raise ValueError("Sucursal no autorizada.")
-    if sv.inventario_de_sucursal(sv.cargar_inventario(),sucursal).empty:
-        raise ValueError("La sucursal no tiene productos en el catálogo oficial.")
-    return _crear_original(nombre,sucursal,usuario,observacion)
-crear_sesion_autorizada._pm_original=_crear_original
-conteo_mod.crear_sesion=crear_sesion_autorizada
-
-def sesion_original():
-    with backend()._cerrojo:
-        pantalla_sesion()
-
-def zonas_original():
-    with backend()._cerrojo:
-        s = sv.obtener_sesion_abierta()
-        if s and st.session_state.get("pm_zona_sesion") != s["IdSesion"]:
-            st.session_state["zona_activa"] = ""
-            st.session_state["pm_zona_sesion"] = s["IdSesion"]
-        pantalla_zonas()
+    st.caption(f"Precios de la lista cargada el {lista['fecha']}.")
+    if puede_cargar:
+        cargar_lista(False)
 
 
 def titulo_simple(titulo="", *args, **kwargs):
@@ -1283,6 +1473,103 @@ def excel_reporte(hojas, titulo, firmas=False):
     return salida.getvalue()
 
 
+def tablero_resumen(lista, contados, vencen):
+    """Indicadores y gráficos calculados solo con datos de la lista."""
+    productos = lista["productos"]
+    unidades, sin_stock, venta, costo, categorias, costos = 0, 0, 0, 0, {}, {}
+    for k, (_, precio) in productos.items():
+        extra = lista.get("extras", {}).get(k, {})
+        fila = extra.get("fila", {})
+        stock = pd.to_numeric(fila.get("STOCK"), errors="coerce")
+        if pd.isna(stock):
+            continue
+        stock = max(float(stock), 0)
+        unidades += stock
+        sin_stock += stock == 0
+        venta += stock * precio
+        costo += stock * a_precio(fila.get("PRECIO COMPRA", ""))
+        cat = extra.get("categoria") or "Sin categoría"
+        categorias[cat] = categorias.get(cat, 0) + stock * precio
+        costos[cat] = costos.get(cat, 0) + stock * a_precio(fila.get("PRECIO COMPRA", ""))
+    kpis = [("Productos", f"{len(productos):,}", ""), ("Unidades en stock", f"{unidades:,.0f}", ""),
+            ("Sin stock", f"{sin_stock:,}", " alerta"), ("Vencidos o por vencer", f"{vencen:,}", " alerta")]
+    avance = round(100 * contados / len(productos)) if productos else 0
+    top = sorted(categorias.items(), key=lambda x: x[1], reverse=True)[:10]
+    mayor = (top[0][1] if top else 0) or 1
+    barras = "".join(f'<div class="barra"><span>{html.escape(str(c))}</span>'
+                     f'<div><i style="width:{100 * v / mayor:.0f}%"></i></div><span>S/ {v:,.0f}</span></div>'
+                     for c, v in top) or "<p>El listado no tiene datos de stock.</p>"
+    techo = max([mayor] + [costos[c] for c, _ in top[:6]])
+    grupos = "".join(f'<div><p><i style="height:{100 * v / techo:.0f}%" title="Venta S/ {v:,.0f}"></i>'
+                     f'<i style="height:{100 * costos[c] / techo:.0f}%" title="Compra S/ {costos[c]:,.0f}"></i></p>'
+                     f'<span>{html.escape(str(c))}</span></div>' for c, v in top[:6])
+    st.markdown(
+        '<div class="tablero fila-kpi">'
+        + "".join(f'<div class="caja kpi{c}"><b>{v}</b>{r}</div>' for r, v, c in kpis)
+        + '</div><div class="tablero-2">'
+        f'<div class="caja"><strong>Valor del inventario</strong><p>A precio de venta</p><h3>S/ {venta:,.0f}</h3>'
+        f'<p>A precio de compra</p><h3>S/ {costo:,.0f}</h3></div>'
+        f'<div class="caja"><strong>Avance del conteo</strong>'
+        f'<div class="dona" style="background:conic-gradient(#2e7d32 {avance}%, #e6e6e6 0)"><span>{avance}%</span></div>'
+        f'<div style="text-align:center">{contados} de {len(productos)} productos</div></div>'
+        f'<div class="caja top"><strong>Top 10 categorías por valor</strong>{barras}</div>'
+        f'<div class="caja ancha"><strong>Venta (verde) y compra (rojo) por categoría</strong>'
+        f'<div class="columnas">{grupos}</div></div></div>',
+        unsafe_allow_html=True)
+
+
+def pantalla_panel():
+    """Tablero principal; el panel original queda disponible debajo."""
+    titulo_simple(f"Bienvenido, {nombre_usuario()}")
+    lista = leer_lista()
+    productos = lista["productos"]
+    entradas = []
+    for ruta in archivos_conteo(lista):
+        with open(ruta, encoding="utf-8") as f:
+            entradas += json.load(f)["hist"]
+    conteo = resumir(entradas, lista)
+    limite = hoy() + datetime.timedelta(days=30)
+    vencen = []
+    for k, (nombre, _) in productos.items():
+        buenos, _, fecha = conteo.get(k, [0, 0, ""])
+        try:
+            if fecha:
+                dia = datetime.date.fromisoformat(fecha)
+            elif k in conteo and not buenos:
+                continue  # todo lo contado ya se retiró por vencido
+            else:
+                texto = lista.get("extras", {}).get(k, {}).get("fila", {}).get("VENCIMIENTO", "")
+                dia = datetime.datetime.strptime(texto, "%d-%m-%Y").date()
+        except ValueError:
+            continue
+        if dia <= limite:
+            vencen.append((dia, nombre, k))
+    contados = sum(k in productos for k in conteo)
+    if not productos:
+        st.warning("No hay un listado de productos cargado, por eso el tablero está en cero. "
+                   "Súbelo en «Cotizaciones».")
+    tablero_resumen(lista, contados, len(vencen))
+    st.subheader("Pendientes")
+    tarjetas = [("Por vencer (30 días)", len(vencen), "Escáner", "Ir al conteo"),
+                ("Sin pasar a facturación", sum(not m["hecho"] for m in lista.get("modificados", {}).values()),
+                 "Modificados", "Ver modificados")]
+    if "Cambios" in permitidas:
+        tarjetas.insert(0, ("Cambios de precio pendientes",
+                            sum(not m["hecho"] for m in lista.get("precios", {}).values()),
+                            "Cambios", "Revisar precios"))
+    for i, (columna, (rotulo, valor, ruta, accion)) in enumerate(zip(st.columns(len(tarjetas)), tarjetas)):
+        columna.metric(rotulo, valor)
+        if ruta in permitidas:
+            columna.button(accion, key=f"panel_{i}", on_click=ir, args=(ruta,), use_container_width=True)
+    if vencen:
+        with st.expander("Detalle de vencimientos"):
+            st.dataframe(pd.DataFrame([(f"{d:%d/%m/%Y}", n, k) for d, n, k in sorted(vencen)],
+                                      columns=["Vence", "Producto", "Código"]),
+                         hide_index=True, use_container_width=True)
+    if st.toggle("Ver el panel anterior"):
+        pantalla_inicio()
+
+
 def cabecera():
     """Logo y nombre de la empresa, tomados de la configuración original."""
     ruta = os.path.join(BASE_DIR, _est.logo_ruta) if _est.logo_ruta else ""
@@ -1301,8 +1588,8 @@ def ir(ruta):
 
 
 GRUPOS = {
-    "Tienda": ("Precios", "Etiquetas", "Cambios"),
-    "Inventario": ("Inventario", "Sesión", "Zonas", "Cierre"),
+    "Tienda": ("Precios", "Caja", "Etiquetas", "Cambios"),
+    "Inventario": ("Escáner", "Sesión", "Inventario", "Zonas", "Modificados", "Cierre"),
     "Reportes": ("Inicio", "Resultados", "Análisis"),
 }
 ICONOS = {
@@ -1383,7 +1670,7 @@ except Exception as exc:
 if not st.session_state.autenticado:
     # Cada inicio de sesión empieza en Precios.
     st.session_state.pagina = "Precios"
-    for _k in ("_inicio", "coti", "consulta", "elegido", "zona_activa", "producto_pendiente", "codigo_pendiente", "reconteo_activo") + tuple(k for k in st.session_state if str(k).startswith("pm_")):
+    for _k in ("_inicio", "coti", "consulta", "elegido"):
         st.session_state.pop(_k, None)
     # No dejar borradores del escáner al cerrar sesión; los conteos confirmados
     # permanecen intactos en su almacenamiento original.
@@ -1395,11 +1682,6 @@ if not st.session_state.autenticado:
     except Exception as exc:
         mostrar_error_google(exc, "el inicio de sesión")
     st.stop()
-
-if not st.session_state.get("pm_inicio_preparado"):
-    st.session_state.pm_inicio_preparado = True
-    if permisos.tiene(st.session_state.usuario, "precios"):
-        st.session_state.pagina = "Precios"
 
 # --- control de sesión: duración máxima e inactividad ---
 _ahora = time.time()
@@ -1423,27 +1705,29 @@ except Exception as exc:
     mostrar_error_google(exc, "los permisos de acceso")
     st.stop()
 
-# Las rutas originales mantienen sus permisos y apuntan a la fuente oficial.
-PAGINAS["Inicio"] = ("Panel", pantalla_panel)
-PAGINAS["Precios"] = ("Precios y cotizaciones", pantalla_precios_unificada)
-PAGINAS["Inventario"] = ("Contar (lector / manual)", pantalla_conteo_unificado)
-PAGINAS["Sesión"] = ("Sesiones de inventario", sesion_original)
-PAGINAS["Zonas"] = ("Zonas", zonas_original)
-PAGINAS["Importar datos"] = ("Importar datos", pantalla_importar_unificada)
+# El escáner usa el mismo permiso que el conteo.
+if "Sesión" in permitidas:
+    PAGINAS["Escáner"] = ("Conteo con lector", pantalla_escaner)
+    permitidas.append("Escáner")
+    PAGINAS["Modificados"] = ("Modificados", pantalla_modificados)
+    permitidas.append("Modificados")
+
+# El cotizador usa el mismo permiso que Precios.
 if "Precios" in permitidas:
+    PAGINAS["Caja"] = ("Cotizaciones", pantalla_caja)
+    permitidas.append("Caja")
     PAGINAS["Etiquetas"] = ("Etiquetas", pantalla_etiquetas)
     permitidas.append("Etiquetas")
-if "Importar datos" in permitidas:
+
+# Los costos solo los ve quien administra.
+if {"Importar datos", "Configuración"} & set(permitidas):
     PAGINAS["Cambios"] = ("Cambios de precio", pantalla_cambios)
     permitidas.append("Cambios")
-if "Sesión" in permitidas and "Resultados" in permitidas:
     PAGINAS["Cierre"] = ("Cierre de inventario", pantalla_cierre)
     permitidas.append("Cierre")
-if permisos.rol_de(st.session_state.usuario) == "ADMIN":
-    PAGINAS["Historial"] = ("Historial anterior", pantalla_historial)
-    permitidas.append("Historial")
-if st.session_state.pagina in ("Caja","Escáner","Modificados"):
-    st.session_state.pagina = {"Caja":"Precios","Escáner":"Inventario","Modificados":"Historial"}[st.session_state.pagina]
+
+if "Inicio" in permitidas:
+    PAGINAS["Inicio"] = ("Panel", pantalla_panel)
 
 if permitidas and st.session_state.pagina not in permitidas:
     st.session_state.pagina = permitidas[0]
@@ -1477,7 +1761,7 @@ if not permitidas:
     st.stop()
 
 # --- accesos fijos, solo en celular ---
-movil = [r for r in ("Precios", "Inventario") if r in permitidas]
+movil = [r for r in ("Precios", "Sesión") if r in permitidas]
 if movil:
     with st.container(key="premium_movil_nav"):
         columnas = st.columns(len(movil))
