@@ -263,6 +263,27 @@ CSS = """
 .stApp [data-testid="stMain"] :is([data-testid="stButton"],[data-testid="stFormSubmitButton"],[data-testid="stDownloadButton"]) button:disabled * {
     color: #8a8a8a !important;
 }
+.stApp { background: #eaf2f7; }
+.stApp [data-testid="stSidebar"] { background: #27536b; border-right: 0; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button * { color: #e3eef4 !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button:hover { background: #356780 !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #eaf2f7 !important; box-shadow: none !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #173b4f !important; }
+.stApp [data-testid="stSidebar"] :is(.grupo, .usuario, .usuario span, summary, summary *) { color: #cfe0ea !important; }
+.stApp .marca { background: #fff; border: 0; border-radius: 12px; padding: 10px; margin-top: 8px; }
+.stApp .titulo { color: #173b4f; border: 0; background: #fff; border-radius: 10px; padding: 14px 18px; }
+.stApp [data-testid="stMain"] [data-testid="stMetric"] { border: 0 !important; }
+.tablero { display: grid; gap: 14px; margin-bottom: 14px; color: #173b4f; }
+.fila-kpi { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+.fila-graf { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.caja { background: #fff; border-radius: 12px; padding: 16px; min-width: 0; }
+.kpi { border: 1px solid #b9d8d0; background: #f3faf8; }
+.kpi.alerta { border-color: #e8bda8; background: #fdf4ef; }
+.kpi b { display: block; font-size: 1.7rem; }
+.dona { width: 150px; height: 150px; border-radius: 50%; margin: 14px auto; display: grid; place-items: center; }
+.dona span { background: #fff; width: 96px; height: 96px; border-radius: 50%; display: grid; place-items: center; font-size: 1.4rem; font-weight: 700; }
+.barra { display: grid; grid-template-columns: 38% 1fr auto; gap: 8px; align-items: center; font-size: .76rem; margin-top: 8px; }
+.barra i { display: block; height: 9px; border-radius: 5px; background: #527f99; }
 </style>
 """
 
@@ -1413,9 +1434,47 @@ def excel_reporte(hojas, titulo, firmas=False):
     return salida.getvalue()
 
 
+def tablero_resumen(lista, contados, vencen):
+    """Indicadores y gráficos calculados solo con datos de la lista."""
+    productos = lista["productos"]
+    unidades, sin_stock, venta, costo, categorias = 0, 0, 0, 0, {}
+    for k, (_, precio) in productos.items():
+        extra = lista.get("extras", {}).get(k, {})
+        fila = extra.get("fila", {})
+        stock = pd.to_numeric(fila.get("STOCK"), errors="coerce")
+        if pd.isna(stock):
+            continue
+        stock = max(float(stock), 0)
+        unidades += stock
+        sin_stock += stock == 0
+        venta += stock * precio
+        costo += stock * a_precio(fila.get("PRECIO COMPRA", ""))
+        cat = extra.get("categoria") or "Sin categoría"
+        categorias[cat] = categorias.get(cat, 0) + stock * precio
+    kpis = [("Productos", f"{len(productos):,}", ""), ("Unidades en stock", f"{unidades:,.0f}", ""),
+            ("Sin stock", f"{sin_stock:,}", " alerta"), ("Vencidos o por vencer", f"{vencen:,}", " alerta")]
+    avance = round(100 * contados / len(productos)) if productos else 0
+    top = sorted(categorias.items(), key=lambda x: x[1], reverse=True)[:10]
+    mayor = (top[0][1] if top else 0) or 1
+    barras = "".join(f'<div class="barra"><span>{html.escape(str(c))}</span>'
+                     f'<div><i style="width:{100 * v / mayor:.0f}%"></i></div><span>S/ {v:,.0f}</span></div>'
+                     for c, v in top) or "<p>El listado no tiene datos de stock.</p>"
+    st.markdown(
+        '<div class="tablero fila-kpi">'
+        + "".join(f'<div class="caja kpi{c}"><b>{v}</b>{r}</div>' for r, v, c in kpis)
+        + '</div><div class="tablero fila-graf">'
+        f'<div class="caja"><strong>Valor del inventario</strong><p>A precio de venta</p><h3>S/ {venta:,.2f}</h3>'
+        f'<p>A precio de compra</p><h3>S/ {costo:,.2f}</h3></div>'
+        f'<div class="caja"><strong>Avance del conteo</strong>'
+        f'<div class="dona" style="background:conic-gradient(#527f99 {avance}%, #c5d9e4 0)"><span>{avance}%</span></div>'
+        f'<div style="text-align:center">{contados} de {len(productos)} productos</div></div>'
+        f'<div class="caja"><strong>Top 10 categorías por valor</strong>{barras}</div></div>',
+        unsafe_allow_html=True)
+
+
 def pantalla_panel():
-    """Resumen de pendientes, seguido del panel original."""
-    titulo_simple("Pendientes de hoy")
+    """Tablero principal; el panel original queda disponible debajo."""
+    titulo_simple(f"Bienvenido, {nombre_usuario()}")
     lista = leer_lista()
     productos = lista["productos"]
     entradas = []
@@ -1440,10 +1499,11 @@ def pantalla_panel():
         if dia <= limite:
             vencen.append((dia, nombre, k))
     contados = sum(k in productos for k in conteo)
-    tarjetas = [("Vencidos o por vencer (30 días)", len(vencen), "Escáner", "Ir al conteo"),
+    tablero_resumen(lista, contados, len(vencen))
+    st.subheader("Pendientes")
+    tarjetas = [("Por vencer (30 días)", len(vencen), "Escáner", "Ir al conteo"),
                 ("Sin pasar a facturación", sum(not m["hecho"] for m in lista.get("modificados", {}).values()),
-                 "Modificados", "Ver modificados"),
-                ("Productos contados", f"{contados} de {len(productos)}", "Escáner", "Continuar conteo")]
+                 "Modificados", "Ver modificados")]
     if "Cambios" in permitidas:
         tarjetas.insert(0, ("Cambios de precio pendientes",
                             sum(not m["hecho"] for m in lista.get("precios", {}).values()),
@@ -1452,15 +1512,13 @@ def pantalla_panel():
         columna.metric(rotulo, valor)
         if ruta in permitidas:
             columna.button(accion, key=f"panel_{i}", on_click=ir, args=(ruta,), use_container_width=True)
-    if productos:
-        st.progress(contados / len(productos), text="Avance del inventario con lector")
     if vencen:
         with st.expander("Detalle de vencimientos"):
             st.dataframe(pd.DataFrame([(f"{d:%d/%m/%Y}", n, k) for d, n, k in sorted(vencen)],
                                       columns=["Vence", "Producto", "Código"]),
                          hide_index=True, use_container_width=True)
-    st.divider()
-    pantalla_inicio()
+    if st.toggle("Ver el panel anterior"):
+        pantalla_inicio()
 
 
 def cabecera():
