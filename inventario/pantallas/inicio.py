@@ -2,7 +2,10 @@
 import streamlit as st
 import streamlit.components.v1 as components
 from inventario.contexto import cfg, moneda_fmt
-from inventario.servicios import actualizar_datos, alertas_operativas, cargar_conteos, cargar_inventario, cargar_sesiones, metricas_cobertura, obtener_sesion_abierta
+from inventario.nucleo import permisos, tiempo
+import pandas as pd
+from datetime import timedelta
+from inventario.servicios import conteos_vigentes, conteo_ciego_usuario, actualizar_datos, alertas_operativas, cargar_conteos, cargar_inventario, cargar_sesiones, metricas_cobertura, obtener_sesion_abierta
 from inventario.ui.componentes import _ir_a, header, kpi, ui_avatar, ui_callout, ui_chip, ui_seccion
 from inventario.utilidades import formato_soles, safe_text, saludo_actual
 
@@ -20,6 +23,7 @@ def pantalla_inicio():
     sesion_actual = obtener_sesion_abierta()
     estado_txt, estado_chip, pct, val_prog = "Sin inventario activo", "neutral", 0, "—"
     if sesion_actual:
+        actual = conteos_vigentes(conteos[conteos["IdSesion"].astype(str) == str(sesion_actual["IdSesion"])])
         m = metricas_cobertura(sesion_actual["IdSesion"], sesion_actual["Sucursal"])
         pct = int(max(0, min(100, m["cobertura"]))) if m["total"] else 0
         estado_txt = f"Inventario en curso · {safe_text(sesion_actual['NombreSesion'])}"
@@ -49,6 +53,19 @@ def pantalla_inicio():
     with k2: kpi("Stock sistema", f"{stock_total:,.0f}", "unidades")
     with k3: kpi("Valor inventario", formato_soles(valor_inventario), "a costo")
     with k4: kpi("Sesiones abiertas", str(sesiones_abiertas), "en curso")
+    if sesion_actual and not conteo_ciego_usuario(usuario):
+        ui_seccion("Avance físico de la sesión", "Conteos manuales, lector y zonas consolidados")
+        p1,p2,p3,p4=st.columns(4)
+        with p1: kpi("Verificados",f"{m['contados']:,}",f"de {m['total']:,}")
+        with p2: kpi("Unidades físicas",f"{actual['StockFisico'].sum():,.0f}","incluye vencidas")
+        with p3: kpi("Unidades vencidas",f"{actual['Vencidos'].sum():,.0f}","detectadas en el conteo")
+        with p4: kpi("Pendientes",f"{m['pendientes']:,}","no son faltantes")
+        if not actual.empty:
+            f = pd.to_datetime(actual["FechaVencimiento"],errors="coerce")
+            alerta=actual[f.notna() & (f <= pd.Timestamp(tiempo.ahora().date()+timedelta(days=30)))]
+            if not alerta.empty:
+                with st.expander(f"Productos con vencimiento próximo o pasado ({len(alerta)})"):
+                    st.dataframe(alerta[["Producto","Sucursal","FechaVencimiento","StockFisico","Vencidos"]],hide_index=True,use_container_width=True)
     st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
 
     c_refresh, c_info = st.columns([1, 3])
@@ -68,19 +85,22 @@ def pantalla_inicio():
     ui_seccion("Acciones rápidas", "Atajos a las tareas más frecuentes")
     a1, a2, a3, a4 = st.columns(4)
     with a1:
-        st.button("Nueva sesión", use_container_width=True, key="qa_sesion", on_click=_ir_a, args=("Sesión",))
+        st.button("Nueva sesión", use_container_width=True, key="qa_sesion", on_click=_ir_a, args=("Sesión",), disabled=not permisos.tiene(usuario,"sesiones"))
     with a2:
-        st.button("Iniciar inventario", use_container_width=True, key="qa_inventario", type="primary", on_click=_ir_a, args=("Inventario",))
+        st.button("Iniciar inventario", use_container_width=True, key="qa_inventario", type="primary", on_click=_ir_a, args=("Inventario",), disabled=not permisos.tiene(usuario,"contar"))
     with a3:
-        st.button("Ver resultados", use_container_width=True, key="qa_resultados", on_click=_ir_a, args=("Resultados",))
+        st.button("Ver resultados", use_container_width=True, key="qa_resultados", on_click=_ir_a, args=("Resultados",), disabled=not permisos.tiene(usuario,"resultados"))
     with a4:
-        st.button("Consultar precio", use_container_width=True, key="qa_precios", on_click=_ir_a, args=("Precios",))
+        st.button("Consultar precio", use_container_width=True, key="qa_precios", on_click=_ir_a, args=("Precios",), disabled=not permisos.tiene(usuario,"precios"))
 
     ui_seccion("Últimos conteos", "Los 10 registros más recientes")
     if conteos.empty:
         st.info("Todavía no existen conteos registrados.")
     else:
-        ult = conteos.tail(10).iloc[::-1].copy()
+        ult = conteos.sort_values("FechaHora",kind="stable").tail(10).iloc[::-1].copy()
+        if conteo_ciego_usuario(usuario):
+            st.dataframe(ult[["FechaHora","NombreUsuario","Producto","MetodoConteo"]],hide_index=True,use_container_width=True)
+            return
         mostrar = ult[["FechaHora", "NombreUsuario", "Producto", "StockSistema", "StockFisico", "Diferencia", "TipoDiferencia", "CostoDiferencia"]].copy()
         mostrar.columns = ["Fecha", "Usuario", "Producto", "Sistema", "Físico", "Dif.", "Resultado", "Impacto"]
         st.dataframe(

@@ -5,7 +5,7 @@ import streamlit as st
 from inventario.contexto import cfg, moneda_fmt
 from inventario.nucleo import permisos
 from inventario.nucleo.esquemas import HEADERS_CONTEO
-from inventario.servicios import buscar_por_codigo, calcular_resumen, cargar_conteos, cargar_inventario, cargar_resumenes, cargar_sesiones, cargar_universo, clasificar_abc, clave_producto, conteos_vigentes, diagnosticar_inventario, es_diferencia_critica, estado_cobertura, generar_ajustes, lista_diferencias, metricas_cobertura, obtener_sesion_abierta, productividad_contadores, tendencia_sesiones
+from inventario.servicios import universo_sesion, buscar_por_codigo, calcular_resumen, cargar_conteos, cargar_inventario, cargar_resumenes, cargar_sesiones, cargar_universo, clasificar_abc, clave_producto, conteos_vigentes, diagnosticar_inventario, es_diferencia_critica, estado_cobertura, generar_ajustes, lista_diferencias, metricas_cobertura, obtener_sesion_abierta, productividad_contadores, tendencia_sesiones
 from inventario.ui.componentes import header, kpi, ui_seccion
 from inventario.utilidades import exportar_excel, formato_soles
 
@@ -111,8 +111,10 @@ def pantalla_resultados():
                 )
                 if st.button("🔁 Iniciar reconteo", use_container_width=True):
                     fila_rec = criticos.loc[idx_rec]
-                    prod_rec = buscar_por_codigo(fila_rec["CodigoBarras"]) or buscar_por_codigo(fila_rec["CodigoProducto"])
+                    universo = universo_sesion(seleccionado, fila_rec["Sucursal"])
+                    prod_rec = buscar_por_codigo(fila_rec["CodigoBarras"], universo) or buscar_por_codigo(fila_rec["CodigoProducto"], universo)
                     if prod_rec:
+                        st.session_state.inventario_sesion_activa = seleccionado
                         st.session_state.producto_pendiente = prod_rec
                         st.session_state.codigo_pendiente = ""
                         st.session_state.reconteo_activo = True
@@ -250,7 +252,7 @@ def _tab_pendientes():
     with c4: kpi("Exactitud", f"{m['exactitud']:.1f}%")
     if not d.empty:
         st.caption(f"Ceros verificados: {m['ceros']} · No localizados: {m['no_localizados']} (continúan pendientes)")
-        filtro_estado = st.multiselect("Estados", sorted(d["EstadoVerificacion"].unique()), default=["PENDIENTE", "NO LOCALIZADO"])
+        filtro_estado = st.multiselect("Estados", sorted(d["EstadoVerificacion"].unique()), default=[v for v in ["PENDIENTE", "NO LOCALIZADO"] if v in set(d["EstadoVerificacion"])])
         texto = st.text_input("Buscar nombre, código, marca o categoría", key="buscar_pendientes")
         cats = sorted([str(x) for x in d["Categoria"].dropna().unique() if str(x).strip()])
         categorias = st.multiselect("Categorías", cats, key="cats_pendientes")

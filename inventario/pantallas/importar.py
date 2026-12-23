@@ -2,8 +2,10 @@
 import pandas as pd
 import streamlit as st
 from inventario.contexto import cfg, datos, permiso, servicio_config
+from inventario.catalogo import importar_catalogo, sucursales
+from inventario.nucleo import permisos
 from inventario.nucleo import importadores as imp
-from inventario.servicios import actualizar_datos, registrar_auditoria
+from inventario.servicios import actualizar_datos, registrar_auditoria, cargar_usuarios
 from inventario.ui.componentes import header, kpi, ui_callout, ui_seccion
 from inventario.utilidades import mostrar_error_google
 
@@ -36,6 +38,7 @@ def _tabla_errores(errores):
 def bloque_importar_productos(prefijo="imp_p", sucursal_defecto=None, permitir_reemplazar=True):
     """Devuelve el resumen de la importación realizada (o None)."""
     c = cfg()
+    en_setup = prefijo == "wiz_p" and not c.setup_completo and cargar_usuarios().empty
     st.download_button("Descargar plantilla de ejemplo (CSV)", _plantilla_productos(), file_name="plantilla_productos.csv", mime="text/csv", key=f"{prefijo}_plantilla")
     archivo = st.file_uploader("Archivo de productos (Excel o CSV)", type=["xlsx", "xls", "csv"], key=f"{prefijo}_archivo")
     if not archivo:
@@ -61,7 +64,10 @@ def bloque_importar_productos(prefijo="imp_p", sucursal_defecto=None, permitir_r
     mapeo = _selector_mapeo(prefijo, df.columns, imp.CAMPOS_PRODUCTO, imp.sugerir_mapeo(df.columns, imp.CAMPOS_PRODUCTO))
     suc_def = sucursal_defecto or (c.sucursales[0] if c.sucursales else "Principal")
     if not mapeo.get("Sucursal"):
-        opciones = list(c.sucursales) or [suc_def]
+        opciones = [suc_def] if en_setup else sucursales()
+        if not opciones:
+            st.error("No tienes sucursales autorizadas.")
+            return None
         suc_def = st.selectbox("Sucursal de estos productos", opciones, index=opciones.index(suc_def) if suc_def in opciones else 0, key=f"{prefijo}_suc")
     out, errores, adv = imp.convertir_productos(df, mapeo, suc_def, offset=h + 2)
     k1, k2, k3 = st.columns(3)
@@ -78,7 +84,7 @@ def bloque_importar_productos(prefijo="imp_p", sucursal_defecto=None, permitir_r
     st.dataframe(out.head(15), use_container_width=True, hide_index=True)
     modos = {"agregar_nuevos": "Agregar solo los productos nuevos (no toca los existentes)",
              "actualizar": "Agregar nuevos y actualizar los existentes (incluye el stock)"}
-    if permitir_reemplazar:
+    if permitir_reemplazar and permisos.rol_de(st.session_state.usuario) == "ADMIN":
         modos["reemplazar"] = "Reemplazar TODO el inventario por este archivo"
     modo = st.radio("¿Cómo importar?", list(modos), format_func=modos.get, key=f"{prefijo}_modo")
     confirmado = True
@@ -86,7 +92,7 @@ def bloque_importar_productos(prefijo="imp_p", sucursal_defecto=None, permitir_r
         confirmado = st.checkbox("Entiendo que esto borra el inventario actual y no se puede deshacer.", key=f"{prefijo}_conf")
     if st.button(f"Importar {len(out):,} productos", type="primary", disabled=not confirmado or not len(out), key=f"{prefijo}_go"):
         try:
-            res = imp.escribir_productos(datos(), out, modo)
+            res = imp.escribir_productos(datos(), out, "agregar_nuevos") if en_setup else importar_catalogo(out, modo)
             registrar_auditoria("IMPORTACION_PRODUCTOS", f"{modo}: {res} · archivo {archivo.name}")
             actualizar_datos()
             st.success(f"Listo: {res['nuevos']} nuevos, {res['actualizados']} actualizados, {res['omitidos']} omitidos.")

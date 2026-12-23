@@ -1,123 +1,135 @@
-"""Consulta de precios."""
+"""Precios, búsqueda y cotización: un catálogo por sucursal y precio recalculado."""
+import hashlib
+import pandas as pd
 import streamlit as st
-from inventario.servicios import buscar_por_codigo, buscar_productos
+from inventario.contexto import empresa_id, permiso
+from inventario.catalogo import alcance, clave, editar_producto, precio_vigente, sucursales
+from inventario.servicios import buscar_productos, cargar_inventario, coincidencias_codigo, refrescar_tabla
 from inventario.ui.componentes import header
-from inventario.utilidades import formato_soles, limpiar_codigo, limpiar_numero, safe_text, sonido_confirmacion
+from inventario.utilidades import formato_soles, safe_text, exportar_excel
 
 
-def tarjeta_precio(producto):
-    nombre = producto.get("Producto", "Producto sin nombre")
-    precio = limpiar_numero(producto.get("PrecioVenta", 0))
-    stock = limpiar_numero(producto.get("StockSistema", 0))
-    unidad = producto.get("Unidad", "") or "unidad"
+def _key(p):
+    return hashlib.sha1(repr(clave(p)).encode()).hexdigest()[:16]
 
-    st.markdown(
-        f"""
-        <div class='price-hero'>
-            <div class='price-label'>{safe_text(nombre)}</div>
-            <div class='price-value'>{formato_soles(precio)}</div>
-            <div class='price-sub'>Precio de venta al público</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        f"""
-        <div class='price-info-grid'>
-            <div class='price-info-item'><div class='lbl'>Código</div><div class='val'>{safe_text(producto.get('CodigoProducto','') or '—')}</div></div>
-            <div class='price-info-item'><div class='lbl'>Marca</div><div class='val'>{safe_text(producto.get('Marca','') or '—')}</div></div>
-            <div class='price-info-item'><div class='lbl'>Categoría</div><div class='val'>{safe_text(producto.get('Categoria','') or '—')}</div></div>
-            <div class='price-info-item'><div class='lbl'>Stock</div><div class='val'>{stock:,.0f} {safe_text(unidad)}</div></div>
-            <div class='price-info-item'><div class='lbl'>Sucursal</div><div class='val'>{safe_text(producto.get('Sucursal','') or '—')}</div></div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    if stock <= 0:
-        st.warning("⚠️ El sistema no registra stock disponible para este producto.")
 
-    if st.button("🔎 Consultar otro producto", type="primary", use_container_width=True):
-        st.session_state.precio_producto = None
-        st.session_state.precio_ultimo_codigo_scan = ""
-        st.rerun()
+def tarjeta_precio(p):
+    st.markdown(f'<div class="etiqueta"><h2>{safe_text(p["Producto"])}</h2>'
+                f'<div class="precio">{safe_text(formato_soles(p["PrecioVenta"]))}</div>'
+                f'<div>{safe_text(p.get("Descripcion",""))} · {safe_text(p.get("Unidad",""))}</div>'
+                f'<small>{safe_text(p.get("CodigoBarras") or p.get("CodigoProducto"))}</small></div>',
+                unsafe_allow_html=True)
+
+
+def _editor(p):
+    if not (permiso("importar") or permiso("configurar")):
+        return
+    v = hashlib.sha1(repr(p).encode()).hexdigest()[:12]
+    with st.expander("Editar producto y precio"):
+        with st.form(f"catalogo_ed_{v}"):
+            n = st.text_input("Nombre y presentación", p["Producto"])
+            cat = st.text_input("Categoría", p["Categoria"])
+            precio = st.number_input("Precio de venta", min_value=0., value=float(p["PrecioVenta"]), step=.1, format="%.2f")
+            costo = st.number_input("Costo unitario", min_value=0., value=max(0.,float(p["CostoUnitario"])), step=.1, format="%.2f")
+            if st.form_submit_button("Guardar en catálogo oficial", type="primary", use_container_width=True):
+                try:
+                    editar_producto(p, {"Producto": n.strip(), "Categoria": cat.strip(), "PrecioVenta": precio, "CostoUnitario": costo})
+                    st.session_state["catalogo_aviso"] = "Producto actualizado. El precio se refleja en consultas, cotizaciones y etiquetas."
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
 
 
 def pantalla_precios():
-    header("Consulta de precios", "Escanea o busca un producto para informar su precio al instante")
-
-    if st.session_state.get("precio_producto"):
-        tarjeta_precio(st.session_state.precio_producto)
+    header("Consulta de precios", "Consulta o cotiza desde el catálogo oficial.")
+    inv = cargar_inventario()
+    sedes = sucursales(inv)
+    if not sedes:
+        st.info("No hay sucursales autorizadas.")
         return
-
-    modo = st.session_state.get("precio_modo", "scanner")
-    a1, a2 = st.columns(2)
-    with a1:
-        if st.button("📷 Escanear código", use_container_width=True, type="primary" if modo == "scanner" else "secondary"):
-            st.session_state.precio_modo = "scanner"
-            st.rerun()
-    with a2:
-        if st.button("🔎 Buscar por nombre", use_container_width=True, type="primary" if modo == "busqueda" else "secondary"):
-            st.session_state.precio_modo = "busqueda"
-            st.rerun()
-
-    st.divider()
-
-    if modo == "busqueda":
-        texto = st.text_input("Buscar producto", placeholder="Ej. Inca Kola, 775..., Coca...", key="precio_texto_busqueda")
-        df = buscar_productos(texto)
-        if df.empty:
-            st.info("Escribe un nombre, marca o código para ver resultados.")
-        else:
-            st.caption(f"Mostrando {len(df):,} resultado(s).")
-            for idx, producto in df.iterrows():
-                nombre = str(producto.get("Producto", "Sin nombre"))
-                precio = formato_soles(producto.get("PrecioVenta", 0))
-                st.markdown(
-                    f"<div class='card'><b>{safe_text(nombre)}</b> — <span style='color:#1071b8;font-weight:800'>{precio}</span>"
-                    f"<br><span style='color:#6b7280;font-size:.8rem'>Código: {safe_text(producto.get('CodigoProducto',''))}</span></div>",
-                    unsafe_allow_html=True,
-                )
-                if st.button("Ver precio", key=f"precio_sel_{idx}", use_container_width=True):
-                    st.session_state.precio_producto = producto.to_dict()
-                    st.rerun()
+    suc = st.selectbox("Sucursal", sedes, key="precio_sucursal_unica") if len(sedes)>1 else sedes[0]
+    d = alcance(inv,suc)
+    st.caption(f"{suc} · Catálogo oficial · {len(d):,} productos")
+    if st.button("Actualizar catálogo", key="precio_actualizar"):
+        refrescar_tabla("inventario", cargar_inventario)
+        st.rerun()
+    if st.session_state.get("catalogo_aviso"):
+        st.success(st.session_state.pop("catalogo_aviso"))
+    if d.empty:
+        st.info("No hay productos en esta sucursal. Cárgalos en Importar datos.")
+        if permiso("importar") and st.button("Ir a Importar datos"):
+            st.session_state.pagina="Importar datos";st.rerun()
+        if st.session_state.usuario.get("Rol","").upper()=="ADMIN" and st.button("Recuperar catálogo anterior"):
+            st.session_state.pagina="Recuperar";st.rerun()
         return
-
-    st.markdown(
-        "<div class='mobile-note'>📱 Apunta la cámara al código de barras. Ideal para responder consultas de precio en caja sin usar el conteo físico.</div>",
-        unsafe_allow_html=True,
-    )
-    try:
-        from streamlit_qrcode_scanner import qrcode_scanner
-        codigo = qrcode_scanner(key="precio_barcode_scanner")
-        if codigo:
-            codigo = limpiar_codigo(codigo)
-            if codigo and codigo != st.session_state.get("precio_ultimo_codigo_scan", ""):
-                st.session_state.precio_ultimo_codigo_scan = codigo
-                producto = buscar_por_codigo(codigo)
-                if producto:
-                    st.session_state.precio_producto = producto
-                    sonido_confirmacion()
-                    st.rerun()
-                else:
-                    st.error(f"No encontramos el código **{codigo}** en el inventario.")
-    except ImportError:
-        st.warning("El escáner no está instalado. Agrega `streamlit-qrcode-scanner` a requirements.txt.")
-    except Exception as exc:
-        st.warning("No se pudo iniciar la cámara. Usa la búsqueda por nombre.")
-        with st.expander("Detalle técnico"):
-            st.code(str(exc))
-
-    st.divider()
-    with st.form("form_codigo_precio", clear_on_submit=True):
-        codigo_manual = st.text_input(
-            "Código de barras / código de producto",
-            placeholder="Escanea con un lector físico o escribe el código y presiona Enter",
-        )
-        buscar = st.form_submit_button("🔎 Consultar precio", use_container_width=True)
-    if buscar and codigo_manual.strip():
-        producto = buscar_por_codigo(codigo_manual)
-        if producto:
-            st.session_state.precio_producto = producto
-            st.rerun()
+    contexto = (empresa_id(), st.session_state.usuario.get("Usuario"), suc)
+    if st.session_state.get("precio_contexto") != contexto:
+        st.session_state.update(precio_contexto=contexto, precio_consulta="", precio_seleccion=None, precio_cotizacion={})
+    carrito = st.session_state.precio_cotizacion
+    with st.form("precio_busqueda_unica", clear_on_submit=True):
+        q = st.text_input("Escanea o busca por nombre, SKU o barras", placeholder="Código o nombre del producto")
+        if st.form_submit_button("Buscar precio", type="primary", use_container_width=True):
+            st.session_state.precio_consulta = q.strip()
+            st.session_state.precio_seleccion = None
+    if st.checkbox("Usar cámara", key="precio_camara"):
+        try:
+            from streamlit_qrcode_scanner import qrcode_scanner
+            code = qrcode_scanner(key="precio_unico_camara")
+            if code and code != st.session_state.get("precio_cam_codigo"):
+                st.session_state.update(precio_cam_codigo=code, precio_consulta=code, precio_seleccion=None)
+                st.rerun()
+        except Exception:
+            st.info("Cámara no disponible. Puedes escribir el código o usar un lector físico.")
+    q = st.session_state.precio_consulta
+    if q:
+        resultados = buscar_productos(q,d)
+        if resultados.empty:
+            st.warning(f"No encontramos «{q}».")
+        elif len(resultados) == 1:
+            st.session_state.precio_seleccion = clave(resultados.iloc[0])
         else:
-            st.error(f"No encontramos el código **{limpiar_codigo(codigo_manual)}** en el inventario.")
+            opciones = list(resultados.index)
+            i = st.selectbox(f"{len(opciones)} coincidencias", opciones, format_func=lambda i: f"{resultados.loc[i,'Producto']} · {resultados.loc[i,'CodigoProducto'] or resultados.loc[i,'CodigoBarras']} · {formato_soles(resultados.loc[i,'PrecioVenta'])}", key="precio_coincidencias_"+hashlib.sha1(q.encode()).hexdigest()[:8])
+            st.session_state.precio_seleccion = clave(resultados.loc[i])
+    p = precio_vigente(d,st.session_state.precio_seleccion) if st.session_state.precio_seleccion else None
+    if p:
+        tarjeta_precio(p)
+        with st.form("cotizar_producto_"+_key(p)):
+            cant = st.number_input("Cantidad para cotizar", min_value=1, value=1, step=1)
+            if st.form_submit_button("Agregar a cotización", use_container_width=True):
+                k = clave(p)
+                carrito[k] = carrito.get(k,0) + int(cant)
+                st.rerun()
+        _editor(p)
+    st.divider()
+    st.subheader("Cotización")
+    if not carrito:
+        st.caption("Agrega un producto para armar una cotización. No modifica el inventario.")
+        return
+    filas = []
+    for k,n in list(carrito.items()):
+        prod = precio_vigente(d,k)
+        if not prod:
+            st.warning(f"Producto {k[1]} ya no disponible en el catálogo.")
+            if st.button("Quitar",key="cot_missing_"+hashlib.sha1(repr(k).encode()).hexdigest()):
+                carrito.pop(k);st.rerun()
+            continue
+        a,b = st.columns([3,1])
+        with a:
+            st.write(f"**{prod['Producto']}** · {formato_soles(prod['PrecioVenta'])}")
+            nuevo = st.number_input("Cantidad",min_value=1,value=int(n),step=1,key=f"cot_n_{_key(prod)}_{n}")
+            if nuevo != n:
+                carrito[k] = nuevo
+                st.rerun()
+        with b:
+            if st.button("Quitar",key=f"cot_q_{_key(prod)}"):
+                carrito.pop(k);st.rerun()
+        filas.append({"Producto":prod["Producto"],"Código":prod["CodigoProducto"] or prod["CodigoBarras"],"Cantidad":n,
+                      "Precio unitario":float(prod["PrecioVenta"]),"Subtotal":round(n*float(prod["PrecioVenta"]),2)})
+    if filas:
+        t = pd.DataFrame(filas)
+        st.dataframe(t,hide_index=True,use_container_width=True)
+        st.metric("Total cotizado",formato_soles(t["Subtotal"].sum()))
+        st.download_button("Descargar cotización",exportar_excel({"Cotización":t}),file_name="cotizacion.xlsx",use_container_width=True)
+    if st.button("Nueva cotización",use_container_width=True):
+        carrito.clear();st.rerun()

@@ -16,6 +16,7 @@ from inventario.utilidades import formato_soles, limpiar_numero, safe_text
 _CLAVES_SESION = [
     "autenticado", "usuario", "pagina", "nav_menu", "reconteo_activo", "sesion_actual", "codigo_pendiente",
     "producto_pendiente", "modo_inventario", "ultimo_codigo_scan", "zona_activa", "precio_producto", "precio_modo",
+    "precio_contexto", "precio_cotizacion", "precio_consulta", "precio_seleccion", "inventario_sesion_activa", "conteo_aviso", "catalogo_aviso", "precio_cam_codigo", "metodo_entrada",
     "precio_ultimo_codigo_scan", "login_timestamp", "ultima_actividad", "gs_q", "_pg_prev", "_pg_n", "_menu_opciones", "cfg_cache",
 ]
 

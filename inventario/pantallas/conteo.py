@@ -1,5 +1,9 @@
 """Sesiones, zonas, escáner y conteo por producto."""
 import streamlit as st
+import pandas as pd
+from inventario.nucleo import tiempo
+from inventario.catalogo import sucursales
+from inventario.servicios import finalizar_sesion, universo_sesion, coincidencias_codigo, cantidades_conteo, version_conteo, refrescar_tabla, cargar_sesiones, clave_producto
 from inventario.constantes import HOJA_ZONAS
 from inventario.contexto import cfg, hoja_control
 from inventario.nucleo import permisos
@@ -73,10 +77,24 @@ def pantalla_zonas():
             st.rerun()
 
 
+def selector_sesion():
+    d = cargar_sesiones()
+    abiertas = d[d["Estado"].str.upper() == "ABIERTA"]
+    if abiertas.empty:
+        return None
+    ids = abiertas["IdSesion"].astype(str).tolist()
+    actual = str(st.session_state.get("inventario_sesion_activa", ids[-1]))
+    elegido = st.selectbox("Sesión activa", ids, index=ids.index(actual) if actual in ids else len(ids)-1,
+                            format_func=lambda k: f"{abiertas.loc[abiertas['IdSesion'].astype(str)==k,'NombreSesion'].iloc[0]} · {abiertas.loc[abiertas['IdSesion'].astype(str)==k,'Sucursal'].iloc[0]}", key="elegir_sesion_"+st.session_state.pagina) if len(ids)>1 else ids[0]
+    if elegido != st.session_state.get("inventario_sesion_activa"):
+        st.session_state.update(inventario_sesion_activa=elegido, zona_activa="", producto_pendiente=None, codigo_pendiente="", reconteo_activo=False)
+    return obtener_sesion_abierta()
+
+
 def pantalla_sesion():
     header("Sesiones de inventario", "Abre, controla y cierra jornadas de conteo")
     usuario = st.session_state.usuario
-    sesion = obtener_sesion_abierta()
+    sesion = selector_sesion()
 
     if sesion:
         st.markdown(
@@ -114,16 +132,9 @@ def pantalla_sesion():
                     st.error("Para un cierre parcial debes indicar el motivo.")
                 else:
                     try:
-                        resumen = calcular_resumen(sesion["IdSesion"])
-                        resumen["ObservacionCierre"] = observacion_cierre.strip()
-                        detalle_cierre = f"Cobertura {m['cobertura']:.1f}% · pendientes {m['pendientes']} · {observacion_cierre.strip()}"
-                        if not cerrar_sesion(sesion["IdSesion"], detalle_cierre):
-                            st.error("No se encontró la sesión para cerrar.")
-                        else:
-                            resumen["Estado"] = "CERRADA"
-                            guardar_resumen(resumen)
-                            st.success("Sesión cerrada; pendientes conservados en el universo de la sesión.")
-                            st.rerun()
+                        finalizar_sesion(sesion, observacion_cierre)
+                        st.success("Sesión cerrada; pendientes conservados en el universo de la sesión.")
+                        st.rerun()
                     except Exception as exc:
                         mostrar_error_google(exc, "cierre de sesión")
     else:
@@ -131,7 +142,8 @@ def pantalla_sesion():
         with st.form("crear_sesion"):
             nombre = st.text_input("Nombre de la sesión", placeholder="Ej. Inventario general septiembre")
             c1, c2 = st.columns(2)
-            sucursal = c1.text_input("Sucursal", placeholder="Ej. Tarapoto")
+            sedes = sucursales()
+            sucursal = c1.selectbox("Sucursal", sedes) if sedes else ""
             observacion = c2.text_input("Observación", placeholder="Opcional")
             crear = st.form_submit_button("➕ Crear sesión", use_container_width=True)
             if crear:
@@ -147,341 +159,143 @@ def pantalla_sesion():
 
 
 def pantalla_scanner(sesion=None):
-    header("Escanear producto", "Usa la cámara del celular o ingresa el código manualmente")
-
-    c_mode, c_stats = st.columns([2, 1])
-    with c_mode:
-        st.markdown(
-            "<div class='mobile-note'>📱 Permite el acceso a la cámara. Apunta al código de barras "
-            "dentro del recuadro — el sonido y la vibración confirman una lectura correcta.</div>",
-            unsafe_allow_html=True,
-        )
-    if sesion:
-        conteos = cargar_conteos()
-        n = contar_productos_sesion(conteos, sesion["IdSesion"])
-        with c_stats:
-            kpi("Contados", f"{n:,}", "en esta sesión")
-
-    try:
-        from streamlit_qrcode_scanner import qrcode_scanner
-        codigo = qrcode_scanner(key="premium_barcode_scanner")
-        if codigo:
-            codigo = limpiar_codigo(codigo)
-            if codigo and codigo != st.session_state.get("ultimo_codigo_scan", ""):
-                st.session_state.ultimo_codigo_scan = codigo
-                st.session_state.codigo_pendiente = codigo
-                sonido_confirmacion()
-                st.rerun()
-    except ImportError:
-        st.warning("El escáner no está instalado. Agrega `streamlit-qrcode-scanner` a requirements.txt.")
-    except Exception as exc:
-        st.warning("No se pudo iniciar la cámara. Puedes utilizar la búsqueda manual.")
-        with st.expander("💡 ¿Problemas con la cámara?"):
-            st.markdown(
-                "- Asegúrate de estar usando **HTTPS** (obligatorio para acceder a la cámara).\n"
-                "- Revisa que el navegador tenga **permiso de cámara** habilitado para este sitio.\n"
-                "- En iPhone, usa **Safari**; en Android, **Chrome** funciona mejor.\n"
-                "- Si la cámara está siendo usada por otra app, ciérrala e intenta de nuevo."
-            )
-            st.code(str(exc))
-
-    st.divider()
+    header("Contar productos", "Escanea un código con lector físico o escribe el nombre.")
     with st.form("form_codigo_manual", clear_on_submit=True):
-        codigo_manual = st.text_input(
-            "Código de barras / código de producto",
-            placeholder="Escanea o escribe el código y presiona Enter",
-        )
-        buscar = st.form_submit_button("🔎 Buscar código", use_container_width=True)
-    if buscar and codigo_manual.strip():
-        st.session_state.codigo_pendiente = limpiar_codigo(codigo_manual)
+        codigo = st.text_input("Código o nombre", placeholder="Escanea o escribe y pulsa Enter")
+        buscar = st.form_submit_button("Buscar producto", type="primary", use_container_width=True)
+    if buscar and codigo.strip():
+        st.session_state.codigo_pendiente = codigo.strip()
+        st.session_state.metodo_entrada = "Lector / código"
         st.rerun()
-
-    if st.button("🔎 No puedo escanear — buscar por nombre", use_container_width=True):
-        st.session_state.modo_inventario = "busqueda"
-        st.session_state.codigo_pendiente = ""
-        st.rerun()
-
+    if st.checkbox("Usar cámara del celular", key="conteo_camara"):
+        try:
+            from streamlit_qrcode_scanner import qrcode_scanner
+            codigo = qrcode_scanner(key="premium_barcode_scanner")
+            if codigo and codigo != st.session_state.get("ultimo_codigo_scan"):
+                st.session_state.update(ultimo_codigo_scan=codigo, codigo_pendiente=codigo, metodo_entrada="Cámara")
+                st.rerun()
+        except Exception:
+            st.info("Cámara no disponible. Puedes utilizar el lector o el buscador.")
     if sesion:
         conteos = cargar_conteos()
-        if not conteos.empty:
-            propios = conteos[conteos["IdSesion"].astype(str) == str(sesion["IdSesion"])].tail(5).iloc[::-1]
-            if not propios.empty:
-                ui_seccion("Últimos escaneados")
-                for _, fila in propios.iterrows():
-                    st.markdown(
-                        f"<div class='card' style='padding:10px 14px;margin-bottom:8px;display:flex;"
-                        f"justify-content:space-between;align-items:center;'>"
-                        f"<span><b>{safe_text(fila['Producto'])}</b> "
-                        f"<span style='color:#6b7280;font-size:.78rem'>({safe_text(fila['FechaHora'])})</span></span>"
-                        f"{'' if conteo_ciego_usuario(st.session_state.usuario) else badge(fila['TipoDiferencia'])}</div>",
-                        unsafe_allow_html=True,
-                    )
+        propios = conteos[conteos["IdSesion"].astype(str) == str(sesion["IdSesion"])].tail(5).iloc[::-1]
+        if not propios.empty:
+            st.subheader("Últimos registros de esta sesión")
+            cols = ["Producto","MetodoConteo","FechaHora","NombreUsuario"]
+            if not conteo_ciego_usuario(st.session_state.usuario):
+                cols += ["StockFisico","Vencidos"]
+            st.dataframe(propios[cols], hide_index=True, use_container_width=True)
 
 
 def pantalla_producto(producto, sesion):
-    codigo = limpiar_codigo(producto.get("CodigoBarras", "")) or limpiar_codigo(producto.get("CodigoProducto", "")) or str(producto.get("Producto", ""))
-    zona = st.session_state.get("zona_activa", "")
-    zona_habilitada = zona_usuario(sesion, st.session_state.usuario) if zona else None
-    if zona and zona_habilitada is None:
-        st.error("La zona seleccionada está finalizada o no te corresponde. Ve a Zonas.")
+    codigo = limpiar_codigo(producto.get("CodigoBarras","")) or limpiar_codigo(producto.get("CodigoProducto",""))
+    u = st.session_state.usuario
+    zona = st.session_state.get("zona_activa","")
+    if zona and zona_usuario(sesion,u) is None:
+        st.error("Selecciona una zona asignada y abierta.")
+        if st.button("Ir a Zonas"):
+            st.session_state.pagina="Zonas";st.rerun()
         return
-    previo_zona = ultimo_conteo_zona(sesion["IdSesion"], zona, producto) if zona_habilitada else None
-    ya_contado = (previo_zona is not None) if zona_habilitada else (ultimo_conteo_producto(sesion["IdSesion"], producto) is not None)
-    # El reconteo solo aplica a productos ya contados (evita etiquetar mal si la bandera quedó activa).
-    es_reconteo = bool(st.session_state.get("reconteo_activo", False)) and ya_contado
-    previo = previo_zona if zona_habilitada else ultimo_conteo_producto(sesion["IdSesion"], producto)
-
-    if zona_habilitada:
-        st.info(f"📍 Conteo en: **{zona}** · Las cantidades de distintas zonas se sumarán.")
-    if ya_contado and not es_reconteo:
-        st.warning("⚠️ Este producto ya fue contado en esta sesión.")
-        if previo and not conteo_ciego_usuario(st.session_state.usuario):
-            st.info(
-                f"Último conteo: {limpiar_numero(previo.get('StockFisico', 0)):,.0f} unidades "
-                f"por {previo.get('NombreUsuario', '')} · {previo.get('FechaHora', '')}."
-            )
-        critico = es_diferencia_critica(previo.get("StockSistema", 0), previo.get("StockFisico", 0), previo.get("CostoUnitario", 0)) if previo else False
-        if critico and not conteo_ciego_usuario(st.session_state.usuario):
-            st.error("Diferencia significativa: se recomienda reconteo independiente.")
-            if not solicitud_pendiente(sesion["IdSesion"], producto):
-                if st.button("Solicitar reconteo por diferencia", key=f"solicitud_{codigo}"):
-                    solicitar_reconteo(sesion, producto, st.session_state.usuario, "Diferencia crítica detectada")
-                    st.rerun()
-            else:
-                st.warning("Reconteo pendiente de resolución.")
-        c_re, c_back = st.columns(2)
-        with c_re:
-            if st.button("🔁 Hacer reconteo", type="primary", use_container_width=True):
-                st.session_state.reconteo_activo = True
-                st.rerun()
-        with c_back:
-            if st.button("↩️ Volver al escáner", use_container_width=True):
-                st.session_state.producto_pendiente = None
-                st.session_state.codigo_pendiente = ""
-                st.rerun()
+    previo = ultimo_conteo_zona(sesion["IdSesion"],zona,producto) if zona else ultimo_conteo_producto(sesion["IdSesion"],producto)
+    ciego = conteo_ciego_usuario(u)
+    if not zona and previo and previo.get("MetodoConteo")=="Por zonas":
+        st.warning("Este producto se está contando por zonas. Selecciona la zona correspondiente para sumar o corregir.")
+        if st.button("Seleccionar zona",key="seleccionar_zona_producto"):
+            st.session_state.pagina="Zonas";st.rerun()
+        if st.button("Volver a buscar",key="volver_zona_producto"):
+            st.session_state.update(producto_pendiente=None,codigo_pendiente="");st.rerun()
         return
-
-    if es_reconteo:
-        header("Reconteo físico", "Verifica nuevamente la cantidad: el último conteo será reemplazado en los resultados")
-        if previo and not conteo_ciego_usuario(st.session_state.usuario):
-            st.info(
-                f"Conteo anterior: {limpiar_numero(previo.get('StockFisico', 0)):,.0f} unidades "
-                f"por {previo.get('NombreUsuario', '')} · {previo.get('FechaHora', '')}. "
-                "El historial se conserva en el detalle."
-            )
-    else:
-        header("Conteo físico", "Compara el stock del sistema con el conteo real")
-    st.markdown(
-        f"""
-        <div class='product-card'>
-            <div class='product-name'>{safe_text(producto.get('Producto','Producto sin nombre'))}</div>
-            <div class='product-meta'>Código: {safe_text(producto.get('CodigoProducto',''))} · Barras: {safe_text(codigo)}</div>
-            <div class='product-meta'>Categoría: {safe_text(producto.get('Categoria',''))} · Marca: {safe_text(producto.get('Marca',''))}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    ciego = conteo_ciego_usuario(st.session_state.usuario)
-    stock_txt = "🔒 Oculto" if ciego else f"{limpiar_numero(producto.get('StockSistema',0)):,.0f}"
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        st.markdown(f"<div class='stock-box'><div class='stock-label'>Stock sistema</div><div class='stock-number'>{stock_txt}</div></div>", unsafe_allow_html=True)
-    with c2:
-        st.markdown(f"<div class='stock-box'><div class='stock-label'>Costo unitario</div><div class='stock-number'>{formato_soles(producto.get('CostoUnitario',0))}</div></div>", unsafe_allow_html=True)
-    with c3:
-        st.markdown(f"<div class='stock-box'><div class='stock-label'>Sucursal</div><div class='stock-number' style='font-size:1rem'>{safe_text(producto.get('Sucursal',''))}</div></div>", unsafe_allow_html=True)
-
-    st.markdown("<br>", unsafe_allow_html=True)
-    fisico = st.number_input(
-        "Cantidad física encontrada",
-        min_value=0.0,
-        value=0.0,
-        step=1.0,
-        key=f"fisico_{codigo}_{sesion['IdSesion']}",
-    )
-    diferencia = fisico - limpiar_numero(producto.get("StockSistema", 0))
-    costo = limpiar_numero(producto.get("CostoUnitario", 0))
-
-    if zona_habilitada:
-        st.caption("El faltante o sobrante se calcula al consolidar todas las zonas; aquí registras solo lo encontrado en esta zona.")
-    if diferencia < 0:
-        tipo = "FALTANTE"
-        if not ciego and not zona_habilitada:
-            st.error(f"🔴 Faltante: {abs(diferencia):,.0f} unidades · {formato_soles(abs(diferencia) * costo)}")
-    elif diferencia > 0:
-        tipo = "SOBRANTE"
-        if not ciego and not zona_habilitada:
-            st.success(f"🟢 Sobrante: {diferencia:,.0f} unidades · {formato_soles(diferencia * costo)}")
-    else:
-        tipo = "OK"
-        if not ciego and not zona_habilitada:
-            st.success("🟢 Stock exacto: no existe diferencia.")
-    if ciego:
-        st.info("🔒 Conteo ciego: el resultado se calculará al guardar.")
-
-    confirmado = True
-    if not ciego and not zona_habilitada and es_diferencia_critica(producto.get("StockSistema", 0), fisico, costo):
-        st.warning(
-            "⚠️ La cantidad difiere de forma significativa del sistema. Revisa estantes, almacén y otras "
-            "ubicaciones, y verifica que el producto sea el correcto antes de guardar."
-        )
-        confirmado = st.checkbox(
-            "Confirmo que el conteo es correcto",
-            key=f"confirma_dif_{codigo}_{sesion['IdSesion']}",
-        )
-
-    verificacion = st.checkbox("He verificado físicamente este producto y confirmo la cantidad indicada (incluido cero).", key=f"verificado_{sesion['IdSesion']}_{codigo}")
-    metodo = st.selectbox("Método de conteo", ["Escáner", "Búsqueda manual", "Código manual"])
-    observacion = st.text_area("Observación", placeholder="Opcional")
-
-    if not ya_contado:
-        with st.expander("🔎 No encuentro este producto"):
-            motivo_no_localizado = st.text_area("Dónde se buscó / motivo", key=f"motivo_nl_{sesion['IdSesion']}_{codigo}")
-            if st.button("Registrar como no localizado", key=f"nl_{sesion['IdSesion']}_{codigo}"):
+    st.markdown(f'<div class="product-card"><div class="product-name">{safe_text(producto["Producto"])}</div>'
+                f'<div class="product-meta">{safe_text(codigo)} · {safe_text(producto["Sucursal"])} · {safe_text(zona or "General")}</div></div>',unsafe_allow_html=True)
+    if previo:
+        st.warning("Este producto ya fue contado en esta zona." if zona else "Este producto ya fue contado en esta sesión.")
+        if not ciego:
+            st.caption(f"Última cantidad: {previo['StockFisico']:g} · {previo.get('Vencidos',0):g} vencidas · {previo['NombreUsuario']}")
+    if not ciego:
+        st.caption(f"Stock del sistema al iniciar la sesión: {limpiar_numero(producto['StockSistema']):g}")
+    import hashlib
+    token = hashlib.sha1(repr((sesion['IdSesion'],zona,codigo,version_conteo(previo))).encode()).hexdigest()[:16]
+    with st.form("conteo_unificado_"+token):
+        modo = st.radio("¿Cómo registrar?",["reemplazar","sumar"],format_func=lambda m:"Reemplazar (reconteo)" if m=="reemplazar" else "Sumar unidades adicionales",horizontal=True) if previo else "reemplazar"
+        fisico = st.number_input("Cantidad total encontrada" if not previo else "Cantidad a registrar",min_value=0.,value=1.,step=1.)
+        vencidos = st.number_input("De esa cantidad, unidades vencidas",min_value=0.,value=0.,step=1.)
+        vence = st.date_input("Vencimiento más próximo de las unidades buenas (opcional)",value=None,format="DD/MM/YYYY")
+        motivo = st.text_input("Motivo de la corrección" if previo else "Observación (opcional)")
+        confirmado = st.checkbox("Verifiqué físicamente las cantidades indicadas.")
+        enviar = st.form_submit_button("Guardar conteo",type="primary",use_container_width=True)
+    if enviar:
+        if not confirmado:
+            st.error("Confirma la verificación física antes de guardar.")
+        elif previo and not motivo.strip():
+            st.error("Indica el motivo de la corrección o suma.")
+        else:
+            try:
+                # El formulario y ambos dispositivos escriben el mismo registro oficial.
+                fn = guardar_conteo_zona if zona else guardar_conteo
+                fn(sesion,u,producto,fisico,st.session_state.get("metodo_entrada","Búsqueda manual"),motivo,bool(previo),
+                   vencidos=vencidos,vence=vence,modo=modo,esperado=version_conteo(previo))
+                st.session_state.update(producto_pendiente=None,codigo_pendiente="",ultimo_codigo_scan="",reconteo_activo=False,conteo_aviso="Conteo guardado en la sesión oficial.")
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                mostrar_error_google(exc,"guardar conteo")
+    if not previo:
+        with st.expander("No encontré físicamente este producto"):
+            motivo_nl=st.text_input("Dónde se buscó / motivo",key="nl_"+token)
+            if st.button("Registrar no localizado",key="nl_btn_"+token):
                 try:
-                    registrar_no_localizado(sesion, producto, motivo_no_localizado)
-                    st.session_state.producto_pendiente = None
-                    st.session_state.codigo_pendiente = ""
+                    registrar_no_localizado(sesion,producto,motivo_nl)
+                    st.session_state.update(producto_pendiente=None,codigo_pendiente="")
                     st.rerun()
                 except Exception as exc:
                     st.error(str(exc))
-    c1, c2 = st.columns(2)
-    with c1:
-        motivo_valido = (not es_reconteo) or bool(observacion.strip())
-        if es_reconteo and not motivo_valido:
-            st.caption("El motivo de corrección es obligatorio para un reconteo.")
-        if st.button("💾 Guardar conteo", type="primary", use_container_width=True, disabled=not (confirmado and verificacion and motivo_valido)):
-            try:
-                if zona_habilitada:
-                    guardar_conteo_zona(sesion, st.session_state.usuario, producto, fisico, metodo, observacion, es_reconteo)
-                else:
-                    guardar_conteo(sesion, st.session_state.usuario, producto, fisico, metodo, observacion, es_reconteo)
-                st.success("Cantidad guardada en la zona." if zona_habilitada else (f"{'Reconteo' if es_reconteo else 'Conteo'} guardado correctamente" if ciego else f"{'Reconteo' if es_reconteo else 'Conteo'} guardado: {tipo}"))
-                sonido_confirmacion()
-                st.session_state.reconteo_activo = False
-                st.session_state.producto_pendiente = None
-                st.session_state.codigo_pendiente = ""
-                st.session_state.ultimo_codigo_scan = ""
-                st.rerun()
-            except Exception as exc:
-                if isinstance(exc, ValueError):
-                    st.error(str(exc))
-                else:
-                    mostrar_error_google(exc, "guardar conteo")
-    with c2:
-        if st.button("↩️ Cancelar", use_container_width=True):
-            st.session_state.reconteo_activo = False
-            st.session_state.producto_pendiente = None
-            st.session_state.codigo_pendiente = ""
-            st.rerun()
-
-
-def pantalla_busqueda(sesion):
-    header("Buscar producto", "Encuentra el producto por nombre, código, descripción o marca")
-    texto = st.text_input("Buscar", placeholder="Ej. Inca Kola, 775..., Coca...")
-
-    inv_completo = cargar_inventario()
-    c1, c2 = st.columns(2)
-    with c1:
-        categorias = ["Todas"] + sorted([c for c in inv_completo["Categoria"].unique() if c]) if not inv_completo.empty else ["Todas"]
-        cat_sel = st.selectbox("Filtrar por categoría", categorias)
-    with c2:
-        sucursales = ["Todas"] + sorted([s for s in inv_completo["Sucursal"].unique() if s]) if not inv_completo.empty else ["Todas"]
-        suc_sel = st.selectbox("Filtrar por sucursal", sucursales)
-
-    df = buscar_productos(texto)
-    if cat_sel != "Todas":
-        df = df[df["Categoria"] == cat_sel]
-    if suc_sel != "Todas":
-        df = df[df["Sucursal"] == suc_sel]
-
-    if df.empty:
-        st.info("No se encontraron productos.")
-    else:
-        st.caption(f"Mostrando {len(df):,} resultado(s).")
-        for idx, producto in df.iterrows():
-            codigo = limpiar_codigo(producto.get("CodigoBarras", ""))
-            nombre = str(producto.get("Producto", "Sin nombre"))
-            st.markdown(
-                f"<div class='card'><b>{safe_text(nombre)}</b><br><span style='color:#6b7280;font-size:.8rem'>Código: {safe_text(producto.get('CodigoProducto',''))} · Barras: {safe_text(codigo)} · Stock: {"Oculto" if conteo_ciego_usuario(st.session_state.usuario) else f"{limpiar_numero(producto.get('StockSistema',0)):,.0f}"}</span></div>",
-                unsafe_allow_html=True,
-            )
-            if st.button("Seleccionar", key=f"sel_prod_{idx}_{codigo}", use_container_width=True):
-                st.session_state.producto_pendiente = producto.to_dict()
-                st.session_state.codigo_pendiente = codigo
-                st.session_state.modo_inventario = "producto"
-                st.rerun()
-
-    if st.button("📷 Volver al escáner", use_container_width=True):
-        st.session_state.modo_inventario = "scanner"
+    if st.button("Volver a buscar",use_container_width=True):
+        st.session_state.update(producto_pendiente=None,codigo_pendiente="",reconteo_activo=False,ultimo_codigo_scan="")
         st.rerun()
 
 
 def pantalla_inventario():
-    sesion = obtener_sesion_abierta()
+    sesion = selector_sesion()
     if not sesion:
         header("Inventario físico", "Primero debes abrir una sesión")
-        st.warning("No existe una sesión abierta.")
-        if st.button("🧾 Ir a Sesión", use_container_width=True):
-            st.session_state.pagina = "Sesión"
-            st.rerun()
+        st.warning("No hay sesión abierta para tus sucursales.")
+        if permisos.tiene(st.session_state.usuario,"sesiones") and st.button("Abrir sesión", type="primary"):
+            st.session_state.pagina="Sesión";st.rerun()
         return
-
-    zona_actual = st.session_state.get("zona_activa", "")
-    if zona_actual:
-        st.info(f"📍 Zona activa: **{zona_actual}**")
-        if st.button("Cambiar de zona"):
-            st.session_state.pagina = "Zonas"
-            st.rerun()
-    elif not zonas_sesion(sesion["IdSesion"]).empty:
-        st.warning("Estás en modo general (sin zona). Para registrar cantidades por góndola, selecciona una zona en el menú Zonas.")
-    m = metricas_cobertura(sesion["IdSesion"], sesion["Sucursal"])
-    contados, total, porcentaje = m["contados"], m["total"], m["cobertura"]
-
-    st.markdown(
-        f"<div class='mobile-note'>🧾 <b>{safe_text(sesion['NombreSesion'])}</b> · {safe_text(sesion['Sucursal'])} · {contados:,}/{total:,} productos · {porcentaje:.1f}%</div>",
-        unsafe_allow_html=True,
-    )
-    st.progress(min(porcentaje / 100, 1.0))
-    with st.expander("⭐ Prioridad: pendientes del inventario anterior"):
-        try:
-            previos = pendientes_anteriores(sesion)
-            if previos.empty:
-                st.info("No hay pendientes históricos aplicables, o ya fueron verificados.")
-            else:
-                st.caption(f"{len(previos)} productos pendientes del inventario anterior, aún sin verificar en esta sesión.")
-                columnas_prioridad = ["Producto", "CodigoProducto", "CodigoBarras", "Categoria", "EstadoVerificacion"]
-                if not conteo_ciego_usuario(st.session_state.usuario):
-                    columnas_prioridad.insert(4, "StockSistema")
-                st.dataframe(previos[columnas_prioridad], hide_index=True, use_container_width=True)
-                st.download_button("Descargar prioridades (Excel)", data=exportar_excel({"Prioridad":previos[columnas_prioridad]}), file_name=f"prioridades_{sesion['IdSesion']}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        except Exception as exc:
-            st.warning(f"No fue posible cargar las prioridades históricas: {exc}")
-
-    if st.session_state.get("producto_pendiente"):
-        pantalla_producto(st.session_state.producto_pendiente, sesion)
-        return
-
-    codigo = st.session_state.get("codigo_pendiente", "")
-    if codigo:
-        producto = buscar_por_codigo(codigo)
-        if producto:
-            st.session_state.producto_pendiente = producto
+    m = metricas_cobertura(sesion["IdSesion"],sesion["Sucursal"])
+    st.caption(f"{sesion['NombreSesion']} · {sesion['Sucursal']} · {st.session_state.get('zona_activa') or 'General'}")
+    st.progress(min(1,m["cobertura"]/100),text=f"{m['contados']:,}/{m['total']:,} productos · {m['cobertura']:.1f}%")
+    if st.session_state.pop("conteo_aviso",None):
+        st.success("Conteo guardado en la sesión oficial.")
+    if st.button("Seleccionar zona",key="conteo_zona"):
+        st.session_state.pagina="Zonas";st.rerun()
+    inv = universo_sesion(sesion["IdSesion"],sesion["Sucursal"])
+    pendiente = st.session_state.get("producto_pendiente")
+    if pendiente:
+        match = inv[clave_producto(inv) == clave_producto(pd.DataFrame([pendiente])).iloc[0]]
+        if len(match)==1:
+            pantalla_producto(match.iloc[0].to_dict(),sesion);return
+        st.session_state.producto_pendiente=None
+        st.warning("El producto no corresponde a esta sesión.")
+    q = st.session_state.get("codigo_pendiente","")
+    if q:
+        resultados=buscar_productos(q,inv)
+        if resultados.empty:
+            st.warning(f"No encontramos «{q}» en el catálogo congelado de esta sesión.")
+        elif len(resultados)==1:
+            st.session_state.producto_pendiente=resultados.iloc[0].to_dict()
             st.rerun()
         else:
-            st.error(f"No encontramos el código **{codigo}** en el inventario.")
-            if st.button("🔎 Buscar por nombre", use_container_width=True):
-                st.session_state.modo_inventario = "busqueda"
-                st.session_state.codigo_pendiente = ""
+            sel=st.selectbox("Selecciona el producto",list(resultados.index),format_func=lambda i:f"{resultados.loc[i,'Producto']} · {resultados.loc[i,'CodigoBarras'] or resultados.loc[i,'CodigoProducto']}")
+            if st.button("Contar producto",type="primary"):
+                st.session_state.update(producto_pendiente=resultados.loc[sel].to_dict(),metodo_entrada="Búsqueda manual")
                 st.rerun()
-            if st.button("↩️ Volver", use_container_width=True):
-                st.session_state.codigo_pendiente = ""
-                st.rerun()
-            return
-
-    modo = st.session_state.get("modo_inventario", "scanner")
-    if modo == "busqueda":
-        pantalla_busqueda(sesion)
-    else:
-        pantalla_scanner(sesion)
+        if st.button("Nueva búsqueda"):
+            st.session_state.update(codigo_pendiente="",ultimo_codigo_scan="");st.rerun()
+        return
+    pantalla_scanner(sesion)
+    with st.expander("Pendientes del inventario anterior"):
+        previos=pendientes_anteriores(sesion)
+        if previos.empty: st.caption("No hay pendientes históricos aplicables.")
+        else: st.dataframe(previos[["Producto","CodigoProducto","CodigoBarras","EstadoVerificacion"]],hide_index=True,use_container_width=True)
