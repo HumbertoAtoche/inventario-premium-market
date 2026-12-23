@@ -614,9 +614,11 @@ def guardar_producto(anterior, nuevo, nombre, precio, categoria):
         head = grid[0]
         candidatos = [(i, dict(zip(head, r))) for i, r in enumerate(grid[1:], 2)
                       if clave_catalogo(dict(zip(head, r))) == anterior]
-        if len(candidatos) != 1:
-            return "No se encontró un único producto oficial con ese código."
-        i, reg = candidatos[0]
+        if not candidatos:
+            return "No se encontró el producto oficial con ese código."
+        if len(candidatos)>1 and nuevo!=anterior:
+            return "Puedes corregir el nombre, precio y categoría de la fila utilizada. Para cambiar el código, primero revisa los registros repetidos."
+        i, reg = candidatos[-1]
         # Conserva el SKU y los datos de stock, costo y demás campos sin alterarlos.
         if nuevo != anterior:
             reg["CodigoBarras"] = nuevo
@@ -864,8 +866,11 @@ def pantalla_etiquetas():
     lista = leer_lista()
     productos = lista["productos"]
     if not productos:
-        st.info("Primero sube el listado de productos en «Cotizaciones».")
+        st.info("Primero sube el listado de productos en «Ajustes → Importar datos».")
         return
+    _, conflictos = diagnostico_duplicados()
+    if conflictos:
+        st.caption("Los códigos con discrepancias usan la última fila. Revisa los casos en Ajustes antes de imprimir etiquetas.")
     st.session_state.etq = [c for c in st.session_state.get("etq", []) if c in productos]
     con_barras = st.checkbox("Incluir código de barras", value=True, key="etq_barras")
     todas = tuple((v[0], v[1], k, con_barras) for k, v in sorted(productos.items(), key=lambda x: x[1][0].casefold())
@@ -1224,6 +1229,63 @@ def clave_catalogo(p):
     return (limpiar_codigo(p.get("CodigoBarras", "")) or limpiar_codigo(p.get("CodigoProducto", ""))).upper()
 
 
+# La tabla física conserva sus filas. Solo la vista de consumo omite códigos
+# repetidos, siguiendo el mismo criterio del importador original (última fila).
+_cargar_inventario_original = getattr(sv.cargar_inventario, "_pm_original", sv.cargar_inventario)
+
+def catalogo_sin_duplicados():
+    d = _cargar_inventario_original()
+    if d.empty:
+        return d
+    claves = d.apply(clave_catalogo, axis=1)
+    return d.loc[claves.eq("") | ~claves.duplicated(keep="last")].copy()
+
+catalogo_sin_duplicados._pm_original = _cargar_inventario_original
+catalogo_sin_duplicados.clear = _cargar_inventario_original.clear
+sv.cargar_inventario = catalogo_sin_duplicados
+# Los módulos originales que importaron el servicio por nombre comparten la
+# misma vista; no se modifican los archivos de la carpeta inventario.
+for _nombre, _mod in list(sys.modules.items()):
+    if _nombre.startswith("inventario.pantallas.") and _mod is not None:
+        _fn = getattr(_mod, "cargar_inventario", None)
+        if _fn is _cargar_inventario_original or getattr(_fn, "_pm_original", None) is _cargar_inventario_original:
+            _mod.cargar_inventario = catalogo_sin_duplicados
+
+def diagnostico_duplicados():
+    d = _cargar_inventario_original()
+    if d.empty:
+        return pd.DataFrame(), set()
+    claves = d.apply(clave_catalogo, axis=1)
+    dup = d.loc[claves.ne("") & claves.duplicated(keep=False)].copy()
+    if dup.empty:
+        return dup, set()
+    dup["Código efectivo"] = claves.loc[dup.index]
+    dup["Registro utilizado"] = ~dup["Código efectivo"].duplicated(keep="last")
+    conflictos = set()
+    campos = ["Producto","CodigoProducto","PrecioVenta","CostoUnitario","StockSistema"]
+    for k,g in dup.groupby("Código efectivo",sort=False):
+        if any(g[c].nunique(dropna=False)>1 for c in campos):
+            conflictos.add(k)
+    dup["Datos distintos"] = dup["Código efectivo"].isin(conflictos)
+    return dup, conflictos
+
+def aviso_codigo_duplicado(codigo):
+    _, conflictos = diagnostico_duplicados()
+    if codigo in conflictos:
+        st.warning("Este código tiene registros con datos distintos. Se muestra la última fila del catálogo; verifica el precio si existen diferencias.")
+
+def revisar_duplicados():
+    dup, conflictos = diagnostico_duplicados()
+    if dup.empty:
+        return
+    n=dup["Código efectivo"].nunique()
+    with st.expander(f"Revisar códigos repetidos ({n})",expanded=False):
+        st.info("Los productos repetidos cuentan una sola vez. Se utiliza la última fila del catálogo, sin sumar el stock ni eliminar registros. Los casos con datos distintos requieren revisión.")
+        cols=["Código efectivo","CodigoProducto","Producto","PrecioVenta","CostoUnitario","StockSistema","Registro utilizado","Datos distintos"]
+        st.dataframe(dup[cols],hide_index=True,use_container_width=True)
+        st.caption(f"{len(conflictos)} códigos con diferencias de producto, SKU, precio, costo o stock.")
+        st.download_button("Descargar duplicados (CSV)",dup[cols].to_csv(index=False).encode("utf-8-sig"),file_name="duplicados_catalogo.csv",mime="text/csv",key="pm_dup_csv")
+
 def leer_lista():
     """Vista del catálogo oficial en el formato que usan las pantallas existentes.
     El JSON retiene historial, alias, referencias de conteos y campos propios de Negosy,
@@ -1237,8 +1299,6 @@ def leer_lista():
         k = clave_catalogo(r)
         if not k:
             continue
-        if k in productos:
-            raise ValueError(f"El código {k} está duplicado en el inventario oficial. Revisa la base en Ajustes.")
         sku = str(r.get("CodigoProducto", "")).strip()
         anterior = extras_anteriores.get(k) or por_sku.get(sku.upper(), {})
         fila = dict(anterior.get("fila", {}))
@@ -1326,6 +1386,49 @@ def registrar_precios(lista, productos, extras):
                           "ahora": list(nuevo_precio), "fecha": ahora().strftime("%d/%m/%Y"), "hecho": False}
 
 
+def convertir_catalogo_tolerante(df, mapeo, sucursal, offset):
+    rev = df.iloc[::-1].reset_index(drop=True)
+    # Mark blank required numeric cells invalid, so the native converter
+    # can retain an earlier fully populated repeated row instead.
+    rev_validacion=rev.copy()
+    for c in ("StockSistema","CostoUnitario","PrecioVenta"):
+        columna=mapeo.get(c)
+        if columna in rev_validacion.columns:
+            mascara=rev_validacion[columna].fillna("").astype(str).str.strip().eq("")
+            rev_validacion.loc[mascara,columna]="SIN DATO"
+    out, errores, adv = imp.convertir_productos(rev_validacion, mapeo, sucursal, offset=offset)
+    if any(e.get("fila",0)==0 for e in errores):
+        return out, errores, adv, {}
+    descartadas = {int(e["fila"])-offset for e in errores}
+    fuentes = [i for i in range(len(rev)) if i not in descartadas]
+    # Los índices de salida corresponden a filas válidas, incluso con duplicados.
+    if len(fuentes)!=len(out):
+        return out.iloc[:0], [{"fila":0,"problema":"No se pudo identificar las filas válidas."}], adv, {}
+    originales={}
+    mantener=[]
+    repetidos=set()
+    for i,r in out.iterrows():
+        k=clave_catalogo(r)
+        if k in originales:
+            repetidos.add(k)
+            continue
+        mantener.append(i)
+        originales[k]=rev.iloc[fuentes[i]].to_dict()
+    out=out.loc[mantener].iloc[::-1].reset_index(drop=True)
+    remapeados=[]
+    omitidos=0
+    for e in errores:
+        pos=int(e["fila"])-offset
+        fila=rev.iloc[pos]
+        codigo=clave_catalogo({c:fila.get(mapeo.get(c),"") for c in ("CodigoBarras","CodigoProducto")})
+        if str(e["problema"]).startswith("Duplicado") or codigo in originales:
+            omitidos+=1
+        else:
+            remapeados.append({**e,"fila":offset+len(rev)-1-pos})
+    if omitidos or repetidos:
+        adv.append(f"{omitidos+len(repetidos)} filas repetidas omitidas. Se utiliza la última fila válida de cada código.")
+    return out, remapeados, adv, originales
+
 def importar_catalogo(df, mapeo, archivo, offset):
     """Actualiza una sola vez la tabla Inventario. Conserva los códigos no incluidos.
     Los campos adicionales del archivo se guardan únicamente para los formatos de Negosy.
@@ -1336,36 +1439,48 @@ def importar_catalogo(df, mapeo, archivo, offset):
         sv.cargar_inventario.clear()
         anterior = leer_lista()
         inventario = sv.cargar_inventario()
+        inventario_original = _cargar_inventario_original()
         # Una tienda: conservar el nombre de la sucursal original, sin selector.
-        existentes = [str(x).strip() for x in inventario["Sucursal"].unique() if str(x).strip()]
+        existentes = [str(x).strip() for x in inventario_original["Sucursal"].unique() if str(x).strip()]
         sucursal = existentes[0] if len(existentes) == 1 else (cfg().sucursales or ["Principal"])[0]
         mapeo = dict(mapeo, Sucursal=None)
-        out, errores, advertencias = imp.convertir_productos(df, mapeo, sucursal, offset=offset)
+        out, errores, advertencias, fuentes = convertir_catalogo_tolerante(df, mapeo, sucursal, offset)
         if errores or out.empty:
             raise ValueError("Hay filas inválidas; corrige el archivo antes de confirmar.")
         # No reemplazar datos por ceros si el archivo trae columnas incompletas.
         for c in ("StockSistema", "CostoUnitario", "PrecioVenta"):
-            if not mapeo.get(c) or df[mapeo[c]].fillna("").astype(str).str.strip().eq("").any():
+            if not mapeo.get(c) or any(not str(f.get(mapeo[c],"")).strip() for f in fuentes.values()):
                 raise ValueError("Incluye stock, precio de compra y precio de venta en todas las filas (0 si corresponde).")
         if len(existentes) > 1:
             raise ValueError("El catálogo existente contiene más de una sucursal. No se modificó; revisa los registros antes de importar.")
-        if not inventario.empty and inventario.apply(clave_catalogo, axis=1).duplicated().any():
-            raise ValueError("Existen códigos duplicados en el catálogo anterior; corrígelos antes de importar.")
         previos = {clave_catalogo(r):r for r in inventario.to_dict("records")}
-        # La carga de una tienda no puede duplicar un SKU ni un código.
-        skus=out["CodigoProducto"].astype(str).str.strip().str.upper()
-        if skus[skus.ne("")].duplicated().any():
-            raise ValueError("Hay SKU repetidos en el archivo; revisa el catálogo.")
-        por_sku = {str(r["CodigoProducto"]).strip().upper():clave_catalogo(r) for r in previos.values() if r.get("CodigoProducto")}
-        # Si un SKU conocido cambió de barras, se requiere la corrección explícita:
-        # evita duplicar un producto o perder la referencia a conteos históricos.
-        for _, r in out.iterrows():
-            k = clave_catalogo(r)
-            sku = str(r["CodigoProducto"]).strip().upper()
-            if sku and sku in por_sku and por_sku[sku] != k:
-                raise ValueError(f"El SKU {sku} cambió de código. Corrígelo en Ajustes antes de importar (para no duplicarlo).")
-        if out.apply(clave_catalogo, axis=1).duplicated().any():
-            raise ValueError("Hay códigos duplicados en el archivo.")
+        por_sku = {}
+        for k,r in previos.items():
+            sku=str(r.get("CodigoProducto","")).strip().upper()
+            if sku:
+                por_sku.setdefault(sku,set()).add(k)
+        omitidos_sku=[]
+        filas_validas=[]
+        for i,r in out.iterrows():
+            k=clave_catalogo(r)
+            sku=str(r["CodigoProducto"]).strip().upper()
+            # Un SKU con distinto código nuevo no debe detener los demás productos.
+            if sku and sku in por_sku and k not in por_sku[sku] and k not in previos:
+                omitidos_sku.append(k)
+                continue
+            filas_validas.append(i)
+        out=out.loc[filas_validas].reset_index(drop=True)
+        if out.empty:
+            raise ValueError("No hay productos para actualizar; revisa los SKU con códigos nuevos.")
+        # El código oficial existente conserva su escritura original para que
+        # el importador no cree otra fila por diferencias de mayúsculas.
+        for i,r in out.iterrows():
+            previo=previos.get(clave_catalogo(r))
+            if previo:
+                if limpiar_codigo(previo.get("CodigoBarras","")).upper()==limpiar_codigo(r.get("CodigoBarras","")).upper():
+                    out.at[i,"CodigoBarras"]=previo["CodigoBarras"]
+                if limpiar_codigo(previo.get("CodigoProducto","")).upper()==limpiar_codigo(r.get("CodigoProducto","")).upper():
+                    out.at[i,"CodigoProducto"]=previo["CodigoProducto"]
         for i, r in out.iterrows():
             previo = previos.get(clave_catalogo(r))
             if previo:
@@ -1377,7 +1492,7 @@ def importar_catalogo(df, mapeo, archivo, offset):
         extras = dict(anterior.get("extras", {}))
         for i, r in out.iterrows():
             k = clave_catalogo(r)
-            f = {str(c):str(v).strip() for c,v in df.iloc[i].items()}
+            f = {str(c):str(v).strip() for c,v in fuentes[k].items()}
             old = extras.get(k, {})
             fila = {**old.get("fila", {}), **f,
                     "CODIGO BARRAS": str(r["CodigoBarras"]), "SKU": str(r["CodigoProducto"]),
@@ -1387,7 +1502,7 @@ def importar_catalogo(df, mapeo, archivo, offset):
             productos[k] = [str(r["Producto"]),float(r["PrecioVenta"])]
             extras[k] = {**old,"sku":str(r["CodigoProducto"]),"categoria":str(r["Categoria"]),"fila":fila}
         registrar_precios(anterior, productos, extras)
-        if not inventario.empty and inventario["Sucursal"].astype(str).str.strip().eq("").any():
+        if not inventario_original.empty and inventario_original["Sucursal"].astype(str).str.strip().eq("").any():
             ws=tabla("inventario")
             grid=ws.get_all_values()
             pos=grid[0].index("Sucursal")
@@ -1397,6 +1512,7 @@ def importar_catalogo(df, mapeo, archivo, offset):
                 ws.update(f"{col}2:{col}{len(grid)}",valores,value_input_option="RAW")
                 sv.cargar_inventario.clear()
         res = imp.escribir_productos(datos(), out, "actualizar")
+        res["sku_omitidos"] = omitidos_sku
         sv.actualizar_datos()
         # La lista nueva es oficial; conserva pendientes anteriores y marca
         # únicamente los que efectivamente ya aparecen en el archivo importado.
@@ -1439,7 +1555,7 @@ def cargar_lista(abierto=True):
     if faltan or not (mapeo.get("CodigoBarras") or mapeo.get("CodigoProducto")):
         st.warning("Selecciona nombre, código, stock, precio de compra y precio de venta.")
         return
-    vista, errores, adv=imp.convertir_productos(df,mapeo,"Principal",offset=h+2)
+    vista, errores, adv, _=convertir_catalogo_tolerante(df,mapeo,"Principal",h+2)
     st.caption(f"{len(vista):,} productos válidos · {len(errores)} filas con problemas")
     if errores:
         imp_ui._tabla_errores(errores)
@@ -1452,6 +1568,8 @@ def cargar_lista(abierto=True):
         try:
             res=importar_catalogo(df,mapeo,archivo.name,h+2)
             st.success(f"Catálogo actualizado: {res['nuevos']} nuevos y {res['actualizados']} actualizados. Ya disponible en todas las pantallas.")
+            if res.get("sku_omitidos"):
+                st.warning("Se omitieron códigos nuevos asociados a SKU existentes para evitar duplicarlos: "+", ".join(res["sku_omitidos"][:20]))
         except ValueError as exc:
             st.error(str(exc))
 
@@ -1464,6 +1582,7 @@ def pantalla_importar_unica():
     productos, ventas = st.tabs(["Productos", "Ventas"])
     with productos:
         cargar_lista()
+        revisar_duplicados()
         st.divider()
         with st.expander("Corregir un producto del catálogo",expanded=bool(st.session_state.get("catalogo_editar"))):
             codigo=st.text_input("Código de barras o SKU",key="catalogo_editar")
@@ -1520,6 +1639,7 @@ def pantalla_caja():
     if elegido in productos:
         nombre, precio = productos[elegido]
         with izquierda:
+            aviso_codigo_duplicado(elegido)
             st.markdown(f'<div class="etiqueta"><h2>{html.escape(nombre)}</h2>'
                         f'<div class="precio"><small>S/</small>{precio:,.2f}</div>'
                         f'Código: {html.escape(elegido)}</div>', unsafe_allow_html=True)
@@ -1535,6 +1655,9 @@ def pantalla_caja():
         validos = {k: n for k, n in coti.items() if k in productos}
         if validos:
             st.subheader("Cotización")
+            _, conflictos = diagnostico_duplicados()
+            if conflictos.intersection(validos):
+                st.caption("Hay códigos con diferencias en la base. Se utiliza el precio de la última fila; verifica esos importes antes de emitir la cotización.")
             for k, n in validos.items():
                 st.write(f"{productos[k][0]}: S/ {n * productos[k][1]:,.2f}")
                 col_cant, col_quitar = st.columns([2, 1])
@@ -1554,6 +1677,8 @@ def pantalla_precios_actual():
         k=clave_catalogo(p)
         coincidencias=[r for r in sv.cargar_inventario().to_dict("records") if clave_catalogo(r)==k]
         st.session_state.precio_producto=coincidencias[0] if len(coincidencias)==1 else None
+    if st.session_state.get("precio_producto"):
+        aviso_codigo_duplicado(clave_catalogo(st.session_state.precio_producto))
     pantalla_precios()
 
 
