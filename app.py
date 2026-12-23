@@ -1147,13 +1147,13 @@ def pantalla_cierre():
     st.button("Empezar un inventario nuevo", on_click=reiniciar_inventario, disabled=not confirmar)
 
 
-def validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy):
+def validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy, permitir_cero=False):
     """Devuelve una lectura válida o un mensaje de error, sin tocar el almacenamiento."""
     codigo = str(codigo or "").strip().upper()
     if not codigo:
         return None, "Ingresa o escanea un código de barras."
     cantidad, vencidas = int(cantidad), int(vencidas)
-    if cantidad < 1 or vencidas < 0 or vencidas > cantidad:
+    if cantidad < (0 if permitir_cero else 1) or vencidas < 0 or vencidas > cantidad:
         return None, "Las vencidas no pueden ser más que el total. No se agregó."
     buenas = cantidad - vencidas
     if buenas and vence and vence < hoy:
@@ -1204,6 +1204,7 @@ button:focus-visible,label.photo:focus-within{outline:3px solid #27536b;outline-
   const $ = id => document.getElementById(id);
   const root=$("app"), view=$("reader"), start=$("start"), stop=$("stop"), photo=$("photo"), file=$("file"), status=$("status");
   let scanner=null, state="idle", generation=0, lastHeight=0, sent=false, parentDisabled=false;
+  let lastAuto="", blocked="", seenBlocked=0, source="camara", autoTimer=null;
   function emit(type,data={}){window.parent.postMessage({isStreamlitMessage:true,type,...data},"*")}
   function size(){
     const height=Math.ceil(root.getBoundingClientRect().height)+2;
@@ -1232,7 +1233,7 @@ button:focus-visible,label.photo:focus-within{outline:3px solid #27536b;outline-
     try{target.clear()}catch(e){}
   }
   async function close(text="Cámara cerrada. Puedes volver a escanear.",error=false){
-    const ticket=++generation, old=scanner;
+    clearTimeout(autoTimer);const ticket=++generation, old=scanner;
     scanner=null;buttons("stopping");releaseTracks();
     await release(old);
     if(ticket!==generation)return;
@@ -1253,26 +1254,28 @@ button:focus-visible,label.photo:focus-within{outline:3px solid #27536b;outline-
   async function decoded(text,ticket){
     text=String(text||"").trim();
     if(!text||ticket!==generation||sent||parentDisabled)return;
-    sent=true;
+    if(blocked && text===blocked){seenBlocked=Date.now();return}
+    blocked="";sent=true;
     try{navigator.vibrate?.(65)}catch(e){}
     // Return each individual scan once, even when the same barcode is scanned again.
     const evento=Date.now().toString(36)+"-"+Math.random().toString(36).slice(2);
     await close("Código leído: "+text);
-    emit("streamlit:setComponentValue",{value:{codigo:text,evento},dataType:"json"});
+    emit("streamlit:setComponentValue",{value:{codigo:text,evento,origen:source},dataType:"json"});
   }
-  async function openCamera(){
+  async function openCamera(auto=false){
     if(state!=="idle"||parentDisabled)return;
     if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){
       msg("La cámara requiere HTTPS y un navegador compatible. Puedes usar una foto o escribir el código.",true);return;
     }
-    sent=false;const ticket=++generation;
+    source="camara";if(auto!==true)blocked="";
+    seenBlocked=Date.now();sent=false;const ticket=++generation;
     view.hidden=false;buttons("starting");msg("Abriendo cámara…");
     let current=null;
     try{
       current=makeScanner();scanner=current;
       const config={fps:10,qrbox:(w,h)=>({width:Math.max(1,Math.floor(w*.86)),height:Math.max(1,Math.min(Math.floor(h*.55),Math.floor(w*.36)))})};
       // No negative offsets or fixed iframe height. Let the camera use its actual aspect ratio.
-      await current.start({facingMode:"environment"},config,(text)=>decoded(text,ticket),()=>{});
+      await current.start({facingMode:"environment"},config,(text)=>decoded(text,ticket),()=>{if(blocked && Date.now()-seenBlocked>1000)blocked=""});
       if(ticket!==generation){await release(current);return}
       const video=view.querySelector("video");
       if(video){video.setAttribute("playsinline","");video.setAttribute("webkit-playsinline","");video.muted=true;video.addEventListener("loadedmetadata",size,{once:true})}
@@ -1285,7 +1288,7 @@ button:focus-visible,label.photo:focus-within{outline:3px solid #27536b;outline-
   }
   async function scanPhoto(image){
     if(!image||state!=="idle"||parentDisabled)return;
-    file.value="";sent=false;const ticket=++generation;
+    file.value="";source="foto";blocked="";sent=false;const ticket=++generation;
     view.hidden=false;buttons("photo");msg("Leyendo código de la foto…");
     try{
       scanner=makeScanner();
@@ -1301,9 +1304,17 @@ button:focus-visible,label.photo:focus-within{outline:3px solid #27536b;outline-
     parentDisabled=Boolean(e.data.disabled);
     if(parentDisabled&&state!=="idle")close();
     start.disabled=parentDisabled;file.disabled=parentDisabled||state!=="idle";size();
+    const args=e.data.args||{};
+    if(args.auto_token && args.auto_token!==lastAuto){
+      lastAuto=args.auto_token;blocked=String(args.ultimo_codigo||"");
+      if(!parentDisabled&&state==="idle"&&!document.hidden){
+        msg("Preparando siguiente lectura. Retira el producto anterior.");
+        clearTimeout(autoTimer);autoTimer=setTimeout(()=>openCamera(true),650);
+      }
+    }
   });
-  window.addEventListener("pagehide",()=>{generation++;releaseTracks();release(scanner);scanner=null});
-  document.addEventListener("visibilitychange",()=>{if(document.hidden&&state!=="idle")close("Cámara pausada. Toca Abrir cámara para continuar.")});
+  window.addEventListener("pagehide",()=>{clearTimeout(autoTimer);generation++;releaseTracks();release(scanner);scanner=null});
+  document.addEventListener("visibilitychange",()=>{if(document.hidden)clearTimeout(autoTimer);if(document.hidden&&state!=="idle")close("Cámara pausada. Toca Abrir cámara para continuar.")});
   emit("streamlit:componentReady",{apiVersion:1});size();
 })();
 </script>
@@ -1330,7 +1341,9 @@ def camara_movil(key):
     """Cada foto/lectura entrega un evento único y no guarda cantidades."""
     try:
         with st.container(key="camera_"+key):
-            lectura = _componente_camara()(key="pmcam_"+key, default=None)
+            auto = st.session_state.pop("pmcam_reabrir_"+key, None) or {}
+            lectura = _componente_camara()(key="pmcam_"+key, default=None,
+                                          auto_token=auto.get("token"), ultimo_codigo=auto.get("codigo"))
     except Exception:
         st.info("La cámara no está disponible. Puedes escribir el código o usar un lector físico.")
         return None
@@ -1341,6 +1354,7 @@ def camara_movil(key):
     if not evento or evento == st.session_state.get(estado):
         return None
     st.session_state[estado] = evento
+    st.session_state["pmcam_origen_"+key] = lectura.get("origen", "foto")
     codigo = limpiar_codigo(lectura.get("codigo", ""))
     # Las pantallas anteriores eliminaban lecturas iguales sucesivas por valor,
     # ahora el evento individual permite volver a escanear el mismo artículo.
@@ -1349,6 +1363,14 @@ def camara_movil(key):
     elif key == "premium_barcode_scanner":
         st.session_state.pop("ultimo_codigo_scan", None)
     return codigo if codigo else None
+
+
+def preparar_siguiente_lectura(key, codigo, continuo):
+    origen = st.session_state.pop("pmcam_origen_"+key, None)
+    if continuo and origen == "camara":
+        st.session_state["pmcam_reabrir_"+key] = {
+            "token": str(time.time_ns()), "codigo": str(codigo or "")
+        }
 
 
 # Las pantallas originales de precios y conteo por sesión invocan este
@@ -1360,136 +1382,223 @@ except ImportError:
     pass
 
 
+def leer_eventos_lector(ruta):
+    """Migra lecturas originales en memoria; no toca archivos hasta guardar."""
+    if not os.path.isfile(ruta):
+        return []
+    with open(ruta, encoding="utf-8") as f:
+        data = json.load(f)
+    if "eventos" in data:
+        return data["eventos"]
+    return [{"lectura": r, "modo": "sumar", "fecha": ""} for r in data["hist"]]
+
+
+def lecturas_vigentes_lector(eventos, lista):
+    """Cada reemplazo afecta solo al archivo del contador que lo hizo.
+    El historial original y las operaciones se conservan; hist es una
+    proyección compatible con Panel, Cierre y exportaciones anteriores.
+    """
+    vigentes = []
+    for evento in eventos:
+        r = evento["lectura"]
+        clave = codigo_actual(str(r[0]).upper(), lista)
+        if evento["modo"] == "reemplazar":
+            vigentes = [a for a in vigentes if codigo_actual(str(a[0]).upper(), lista) != clave]
+        vigentes.append(r)
+    return vigentes
+
+
+def firma_producto_lector(eventos, codigo, lista):
+    k = codigo_actual(str(codigo).upper(), lista)
+    return json.dumps([e for e in eventos if codigo_actual(str(e["lectura"][0]).upper(), lista)==k],
+                      ensure_ascii=False, sort_keys=True)
+
+
+def escribir_eventos_lector(ruta, eventos, lista):
+    with open(ruta+".tmp", "w", encoding="utf-8") as f:
+        json.dump({"hist": lecturas_vigentes_lector(eventos, lista), "eventos": eventos}, f, ensure_ascii=False)
+    os.replace(ruta+".tmp", ruta)
+
+
 def pantalla_escaner():
-    """Conteo con lector. Se guarda en un archivo aparte; no toca el inventario de la app."""
+    """Conteo rápido continuo sin modificar el stock registrado en Negosy."""
+    if not permisos.tiene(st.session_state.usuario, "contar"):
+        st.error("No tienes permiso para contar productos.")
+        return
     titulo_simple("Conteo con lector")
     clave = hashlib.sha1(f"{empresa_id()}|{st.session_state.usuario}".encode()).hexdigest()[:16]
     ruta = os.path.join(BASE_DIR, f"escaner_{clave}.json")
-
-    def leer():
-        if not os.path.isfile(ruta):
-            return []
-        with open(ruta, encoding="utf-8") as f:
-            return json.load(f)["hist"]
-
-    def modificar(cambio):
-        # Releer antes de escribir evita pisar lecturas hechas desde otro dispositivo.
-        with _cerrojo():
-            hist = leer()
-            cambio(hist)
-            with open(ruta + ".tmp", "w", encoding="utf-8") as f:
-                json.dump({"hist": hist}, f, ensure_ascii=False)
-            os.replace(ruta + ".tmp", ruta)
-
-    if os.path.isfile(ruta):
-        registrar_conteo(ruta)
+    prefijo = f"esc_{clave}_"
+    camkey = "lector_"+clave
     lista = leer_lista()
     historico = leer_lista(incluir_inactivos=True)
-    nombres = {k: v[0] for k, v in historico["productos"].items()}
+    nombres = {k:v[0] for k,v in historico["productos"].items()}
+    if os.path.isfile(ruta):
+        registrar_conteo(ruta)
+    eventos = leer_eventos_lector(ruta)
+    hist = lecturas_vigentes_lector(eventos, historico)
+    resumen = resumir(hist, historico)
+    ciego = sv.conteo_ciego_usuario(st.session_state.usuario)
+    continuo = st.toggle("Conteo continuo con cámara", value=True, key="v21_continuo_"+clave,
+                         help="Después de guardar una lectura de cámara, vuelve a abrirla automáticamente.")
+    if st.session_state.pop(prefijo+"guardado", False):
+        st.success("Conteo guardado. Continúa con el siguiente producto.")
     if "aviso_edicion" in st.session_state:
         st.success(st.session_state.pop("aviso_edicion"))
 
-    prefijo = f"esc_{clave}_"
-    campos = {"codigo": "", "cantidad": 1, "vencidas": 0, "vence": None}
-    # Restablecer únicamente después de guardar correctamente. Al fallar una
-    # validación los campos siguen llenos y se pueden corregir.
-    if st.session_state.pop(prefijo + "limpiar", False):
+    campos={"codigo":"","cantidad":1,"vencidas":0,"vence":None}
+    def limpiar_draft():
         for campo, valor in campos.items():
-            st.session_state[prefijo + campo] = valor
+            st.session_state[prefijo+campo]=valor
+        st.session_state.pop("v21_modo_"+clave,None)
+        st.session_state.pop("v21_confirma_"+clave,None)
+        st.session_state.pop("v21_firma_"+clave,None)
+        st.session_state.pop("v21_draft_"+clave,None)
+
+    if st.session_state.pop(prefijo+"limpiar", False):
+        limpiar_draft()
     for campo, valor in campos.items():
-        st.session_state.setdefault(prefijo + campo, valor)
-    if st.session_state.pop(prefijo + "guardado", False):
-        st.success("Conteo guardado.")
-    codigo_camara = camara_movil("lector_"+clave)
-    if codigo_camara:
-        st.session_state[prefijo + "codigo"] = codigo_camara
-        st.success("Código leído. Indica la cantidad y guarda el conteo.")
-    with st.form("escaneo", clear_on_submit=False):
-        codigo = st.text_input("Código de barras", placeholder="Escribe el código o usa tu lector",
-                               key=prefijo + "codigo")
-        cantidad = st.number_input("Cantidad total encontrada", min_value=1, step=1,
-                                   key=prefijo + "cantidad")
-        vencidas = st.number_input("De ellas, ¿cuántas están vencidas?", min_value=0, step=1,
-                                   key=prefijo + "vencidas")
-        vence = st.date_input("Vencimiento de las que se quedan (opcional)", value=None, format="DD/MM/YYYY",
-                              min_value=datetime.date(2020, 1, 1), max_value=datetime.date(2045, 12, 31),
-                              key=prefijo + "vence")
-        enviado = st.form_submit_button("Agregar", type="primary", use_container_width=True)
-    if enviado:
-        entrada, error = validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy())
-        if not error:
-            k_historico = codigo_actual(entrada[0], historico)
-            if k_historico in historico["productos"] and k_historico not in lista["productos"]:
-                error = "Este producto está inactivo en Negosy. Si vuelve al catálogo, importa el listado actualizado."
-        if error:
-            st.error(error)
+        st.session_state.setdefault(prefijo+campo,valor)
+
+    def codigo_manual_cambiado():
+        st.session_state.pop("pmcam_origen_"+camkey,None)
+        st.session_state.pop("pmcam_reabrir_"+camkey,None)
+        st.session_state.pop("v21_modo_"+clave,None)
+        st.session_state.pop("v21_firma_"+clave,None)
+        st.session_state.pop("v21_draft_"+clave,None)
+        for campo, valor in campos.items():
+            if campo!="codigo":
+                st.session_state[prefijo+campo]=valor
+
+    if not str(st.session_state.get(prefijo+"codigo","")).strip():
+        codigo_camara=camara_movil(camkey)
+        if codigo_camara:
+            st.session_state[prefijo+"codigo"]=codigo_camara
+            st.rerun()
+    codigo=st.text_input("Código de barras",placeholder="Escanea o escribe el código",
+                         key=prefijo+"codigo",on_change=codigo_manual_cambiado).strip().upper()
+    if codigo:
+        k=codigo_actual(codigo,historico)
+        activo=k in lista["productos"]
+        if k in historico["productos"] and not activo:
+            st.warning("Este producto está inactivo en Negosy. No se registrará un conteo nuevo.")
         else:
-            modificar(lambda h: h.append(entrada))
-            # La lectura ya quedó guardada; limpiar antes de registrar su ruta
-            # evita repetirla si la siguiente operación falla.
-            st.session_state[prefijo + "limpiar"] = True
-            st.session_state[prefijo + "guardado"] = True
-            registrar_conteo(ruta)
+            st.markdown(f'<div class="premium-lectura"><div><strong>{html.escape(nombres.get(k,"Producto no encontrado"))}</strong><span>{html.escape(k)}</span></div></div>',unsafe_allow_html=True)
+            if not activo:
+                st.warning("Código no encontrado en el catálogo. Se conservará la lectura para revisión.")
+            anterior=resumen.get(k)
+            firma=firma_producto_lector(eventos,k,historico)
+            draft="v21_draft_"+clave
+            if st.session_state.get(draft)!=k:
+                st.session_state[draft]=k
+                st.session_state["v21_firma_"+clave]=firma
+                st.session_state.pop("v21_modo_"+clave,None)
+            if anterior is not None:
+                if not ciego:
+                    st.caption(f"Tu conteo vigente: {anterior[0]:g} buenas y {anterior[1]:g} vencidas.")
+                else:
+                    st.caption("Este producto ya aparece en tu conteo.")
+                modo=st.radio("¿Qué deseas hacer?",["Sumar","Reemplazar"],index=None,key="v21_modo_"+clave,
+                              on_change=lambda: st.session_state.update({prefijo+"cantidad":1,prefijo+"vencidas":0,"v21_confirma_"+clave:False}),
+                              horizontal=True,help="Sumar añade unidades a tu conteo. Reemplazar corrige tu total, sin borrar el historial ni otros usuarios.")
+            else:
+                modo="Sumar"
+            if modo:
+                with st.form("escaneo_v21",clear_on_submit=False):
+                    cantidad=st.number_input("Cantidad adicional encontrada" if modo=="Sumar" and anterior is not None else "Cantidad total encontrada",
+                                              min_value=0 if modo=="Reemplazar" else 1,step=1,key=prefijo+"cantidad")
+                    vencidas=st.number_input("De ellas, ¿cuántas están vencidas?",min_value=0,step=1,key=prefijo+"vencidas")
+                    vence=st.date_input("Vencimiento (opcional)",value=None,format="DD/MM/YYYY",
+                                        min_value=datetime.date(2020,1,1),max_value=datetime.date(2045,12,31),key=prefijo+"vence")
+                    confirm=True
+                    if modo=="Reemplazar":
+                        confirm=st.checkbox("Confirmo reemplazar mi cantidad anterior (incluido cero).",key="v21_confirma_"+clave)
+                    enviado=st.form_submit_button("Guardar y continuar",type="primary",use_container_width=True)
+                if enviado:
+                    entrada,error=validar_lectura_escaner(k,cantidad,vencidas,vence,hoy(),permitir_cero=modo=="Reemplazar")
+                    if not confirm:
+                        error="Confirma el reemplazo antes de guardar."
+                    if error:
+                        st.error(error)
+                    else:
+                        try:
+                            with _cerrojo():
+                                actual=leer_eventos_lector(ruta)
+                                firma_actual=firma_producto_lector(actual,k,historico)
+                                if firma_actual!=st.session_state.get("v21_firma_"+clave):
+                                    st.session_state["v21_firma_"+clave]=firma_actual
+                                    raise ValueError("El conteo cambió mientras lo revisabas. Verifica el total actualizado y vuelve a guardar.")
+                                # Volver a leer catálogo oficial: no reactivar un código retirado durante el conteo.
+                                actual_lista=leer_lista()
+                                actual_historico=leer_lista(incluir_inactivos=True)
+                                if k in actual_historico["productos"] and k not in actual_lista["productos"]:
+                                    raise ValueError("El producto fue inactivado. No se guardó el conteo.")
+                                actual.append({"lectura":entrada,"modo":modo.lower(),"fecha":ahora().isoformat()})
+                                escribir_eventos_lector(ruta,actual,actual_historico)
+                            st.session_state[prefijo+"limpiar"]=True
+                            st.session_state[prefijo+"guardado"]=True
+                            preparar_siguiente_lectura(camkey,k,continuo)
+                            registrar_conteo(ruta)
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
+        if st.button("Cancelar / escanear otro",key="v21_cancelar_"+clave,use_container_width=True):
+            st.session_state[prefijo+"limpiar"]=True
+            st.session_state.pop("pmcam_origen_"+camkey,None)
             st.rerun()
 
-    hist = leer()
-    resumen = resumir(hist, historico)
-    totales = {c: r[0] for c, r in resumen.items()}
-    if not totales:
+    if not eventos:
         return
-
-    ultimo, cant, *resto = hist[-1]
-    ultimo = codigo_actual(ultimo, historico)
-    vencido, _, retiradas = resto + [False, "", 0][len(resto):]
-    if vencido:  # lecturas guardadas con la versión anterior
-        cant, retiradas = 0, cant
-    nombre = nombres.get(ultimo)
-    mensaje = f"{nombre or ultimo}: +{cant} buenas, {retiradas} vencidas (total bueno {totales[ultimo]})"
-    if nombres and nombre is None:
-        st.error(f"Código no encontrado en la lista. {mensaje}")
-    else:
-        st.success(mensaje)
-    if st.button("Deshacer último", use_container_width=True):
-        modificar(lambda h: h and h.pop())
+    st.divider()
+    st.subheader("Últimos registros")
+    tarjetas=[]
+    for evento in reversed(eventos[-5:]):
+        r=evento["lectura"]
+        codigo_lectura,unidades,*datos=r
+        cod_actual=codigo_actual(codigo_lectura,historico)
+        es_vencida,_,retiradas=datos+[False,"",0][len(datos):]
+        buenas,malas=(0,unidades) if es_vencida else (unidades,retiradas)
+        accion="Reemplazó" if evento["modo"]=="reemplazar" else "Sumó"
+        tarjetas.append('<div class="premium-lectura">'
+                        f'<div><strong>{html.escape(nombres.get(cod_actual,cod_actual))}</strong><span>{html.escape(cod_actual)} · {accion}</span></div>'
+                        f'<div class="premium-unidades"><b>{int(buenas)}</b> buenas'
+                        +(f'<span>{int(malas)} vencidas</span>' if malas else '')+'</div></div>')
+    st.markdown('<div class="premium-lecturas">'+''.join(tarjetas)+'</div>',unsafe_allow_html=True)
+    if st.button("Deshacer último",use_container_width=True,key="v21_deshacer_"+clave):
+        with _cerrojo():
+            actual=leer_eventos_lector(ruta)
+            if actual and actual==eventos:
+                actual.pop()
+                escribir_eventos_lector(ruta,actual,historico)
+                st.session_state.pop("v21_draft_"+clave,None)
+            else:
+                st.warning("El conteo cambió. Revisa el último registro antes de deshacer.")
+                st.stop()
         st.rerun()
 
-    if "Importar datos" in permitidas:
-        if st.button("Corregir producto en Ajustes", key="editar_producto_ajustes"):
-            st.session_state.catalogo_editar = ultimo
-            ir("Importar datos")
-            st.rerun()
+    ultimo=codigo_actual(eventos[-1]["lectura"][0],historico)
+    if "Importar datos" in permitidas and st.button("Corregir producto en Ajustes",key="editar_producto_ajustes"):
+        st.session_state.catalogo_editar=ultimo
+        ir("Importar datos")
+        st.rerun()
 
-    st.subheader("Últimos registros")
-    tarjetas = []
-    for lectura in reversed(hist[-5:]):
-        codigo_lectura, unidades, *datos = lectura
-        cod_actual = codigo_actual(codigo_lectura, historico)
-        es_vencida, _, retiradas = datos + [False, "", 0][len(datos):]
-        buenas, malas = (0, unidades) if es_vencida else (unidades, retiradas)
-        nombre_lectura = nombres.get(cod_actual) or cod_actual
-        tarjetas.append(
-            '<div class="premium-lectura">'
-            f'<div><strong>{html.escape(str(nombre_lectura))}</strong>'
-            f'<span>{html.escape(str(cod_actual))}</span></div>'
-            f'<div class="premium-unidades"><b>{int(buenas)}</b> buenas'
-            + (f'<span>{int(malas)} vencidas</span>' if malas else '')
-            + '</div></div>'
-        )
-    st.markdown('<div class="premium-lecturas">' + ''.join(tarjetas) + '</div>', unsafe_allow_html=True)
-
-    def fila(cod, total):
-        e = historico.get("extras", {}).get(cod, {})
-        stock = pd.to_numeric(e.get("fila", {}).get("STOCK"), errors="coerce")
-        return (cod, e.get("sku", ""), nombres.get(cod, "NO ENCONTRADO" if nombres else ""), total,
-                stock, resumen[cod][1], total + resumen[cod][1] - stock, "/".join(reversed(resumen[cod][2].split("-"))))
-
-    filas = pd.DataFrame([fila(c, t) for c, t in reversed(list(totales.items()))],
-                         columns=["Código", "SKU", "Producto", "Cantidad", "Stock sistema", "Vencidos", "Diferencia", "Vence"])
-    st.dataframe(filas, hide_index=True, use_container_width=True)
-    st.download_button("Descargar conteo (Excel)", excel({"Conteo": filas}),
-                       file_name="conteo.xlsx", mime=MIME_EXCEL, use_container_width=True)
+    def fila(cod,total):
+        e=historico.get("extras",{}).get(cod,{})
+        stock=pd.to_numeric(e.get("fila",{}).get("STOCK"),errors="coerce")
+        return (cod,e.get("sku",""),nombres.get(cod,"NO ENCONTRADO"),total,stock,resumen[cod][1],
+                total+resumen[cod][1]-stock,"/".join(reversed(resumen[cod][2].split("-"))))
+    filas=pd.DataFrame([fila(c,r[0]) for c,r in reversed(list(resumen.items()))],
+                       columns=["Código","SKU","Producto","Cantidad","Stock sistema","Vencidos","Diferencia","Vence"])
+    if ciego:
+        filas=filas.drop(columns=["Stock sistema","Diferencia"])
+    with st.expander("Conteo consolidado y descarga"):
+        st.dataframe(filas,hide_index=True,use_container_width=True)
+        st.download_button("Descargar conteo (Excel)",excel({"Conteo":filas}),file_name="conteo.xlsx",mime=MIME_EXCEL,use_container_width=True)
     if st.checkbox("Quiero borrar este conteo") and st.button("Borrar conteo"):
-        modificar(lambda h: h.clear())
+        with _cerrojo():
+            if os.path.isfile(ruta):
+                os.replace(ruta,f"{ruta}.{time.time_ns()}.bak")
+        st.session_state[prefijo+"limpiar"]=True
         st.rerun()
 
 
@@ -1583,10 +1692,210 @@ for _nom,_modulo_tienda in list(sys.modules.items()):
 # se entrega al flujo de conteo nativo usa la misma referencia histórica.
 from inventario.pantallas import conteo as _conteo_mod
 _producto_nativo=getattr(_conteo_mod.pantalla_producto,"_pm_original",_conteo_mod.pantalla_producto)
+def preferencia_continua_sesion():
+    pref="v21_sesion_continuo_preferencia"
+    widget="v21_continuo_sesion"
+    st.session_state.setdefault(pref,True)
+    def cambiar():
+        st.session_state[pref]=st.session_state[widget]
+    return st.toggle("Conteo continuo con cámara",value=st.session_state[pref],key=widget,on_change=cambiar)
+
+
+def solicitud_independiente(sid,p):
+    d=sv.solicitudes_producto(sid,p)
+    if d.empty:
+        return False
+    r=d.iloc[-1]
+    return str(r.get("Estado","")).upper()=="PENDIENTE" and str(r.get("Motivo","")) not in (
+        "Diferencia crítica automática","Diferencia crítica después de sumar unidades")
+
+
+def firma_conteo_sesion(previo):
+    if previo is None:
+        return None
+    return tuple(str(previo.get(c,"")) for c in ("IdRegistro","FechaHora","Usuario","StockFisico","Observacion","Zona"))
+
+
+def refrescar_conteo_sesion():
+    # Servicios del repositorio; invalidar cachés antes de decidir el total.
+    for nombre in ("cargar_sesiones","cargar_conteos","cargar_conteos_zona","cargar_zonas","cargar_control_reconteos"):
+        cargador=getattr(sv,nombre,None)
+        if cargador is not None:
+            cargador.clear()
+
+
 def producto_tienda_unica(producto,sesion):
+    """Conteo V2.1 sobre servicios oficiales. Sumar guarda el total nuevo;
+    reemplazar conserva la fila anterior como histórico de reconteo."""
+    usuario=st.session_state.usuario
+    if not permisos.tiene(usuario,"contar"):
+        st.error("No tienes permiso para contar.")
+        return
     p=dict(producto)
     p["Sucursal"]=str(sesion.get("Sucursal") or SUCURSAL_UNICA)
-    return _producto_nativo(p,sesion)
+    sid=str(sesion["IdSesion"])
+    codigo=limpiar_codigo(p.get("CodigoBarras","")) or limpiar_codigo(p.get("CodigoProducto",""))
+    k=clave_catalogo(p) or str(p.get("Producto",""))
+    zona=st.session_state.get("zona_activa","")
+    if zona and sv.zona_usuario(sesion,usuario) is None:
+        st.error("La zona seleccionada está finalizada o no te corresponde. Ve a Zonas.")
+        return
+    def previo_actual():
+        return sv.ultimo_conteo_zona(sid,zona,p) if zona else sv.ultimo_conteo_producto(sid,p)
+    previo=previo_actual()
+    ciego=sv.conteo_ciego_usuario(usuario)
+    stock=float(p.get("StockSistema",0) or 0)
+    costo=float(p.get("CostoUnitario",0) or 0)
+    ficha=hashlib.sha1(f"{sid}|{zona}|{k}".encode()).hexdigest()[:16]
+    base="v21_sesion_"+ficha+"_"
+    draft="v21_sesion_draft"
+    if st.session_state.get(draft)!=ficha:
+        st.session_state[draft]=ficha
+        st.session_state[base+"firma"]=firma_conteo_sesion(previo)
+        for c in ("modo","cantidad","motivo","verificado","critico","solicitar"):
+            st.session_state.pop(base+c,None)
+    forzado=bool(st.session_state.get("reconteo_activo",False))
+    if forzado and previo is None:
+        # La vista de resultados pudo haberse quedado con una selección antigua.
+        st.session_state.reconteo_activo=False
+        forzado=False
+    titulo_simple("Reconteo físico" if forzado else "Conteo físico")
+    st.markdown(f'<div class="premium-lectura"><div><strong>{html.escape(str(p.get("Producto","")))}</strong>'
+                f'<span>{html.escape(codigo)} · SKU {html.escape(str(p.get("CodigoProducto","")))}</span></div></div>',unsafe_allow_html=True)
+    if zona:
+        st.info(f"Zona activa: {zona} · Las cantidades de otras zonas no se modifican.")
+    if not ciego:
+        cols=st.columns(2)
+        cols[0].metric("Stock sistema",f"{stock:g}")
+        cols[1].metric("Costo unitario",f"S/ {costo:,.2f}")
+    else:
+        st.caption("Conteo ciego: el stock y los resultados anteriores permanecen ocultos.")
+    continuo=preferencia_continua_sesion()
+    pendiente=sv.solicitud_pendiente(sid,p)
+    if previo is not None:
+        anterior=float(previo.get("StockFisico",0) or 0)
+        if not ciego:
+            st.caption(f"Último conteo {'de esta zona' if zona else 'de la sesión'}: {anterior:g} unidades · {previo.get('NombreUsuario','')}")
+        else:
+            st.caption("Este producto ya tiene un conteo.")
+        if pendiente:
+            st.warning("Existe un reconteo pendiente. El reemplazo verifica nuevamente el total.")
+        elif not ciego and sv.es_diferencia_critica(previo.get("StockSistema",0),anterior,previo.get("CostoUnitario",0)):
+            if st.button("Solicitar reconteo por diferencia",key=base+"solicitar"):
+                sv.solicitar_reconteo(sesion,p,usuario,"Diferencia crítica detectada")
+                st.rerun()
+        if forzado:
+            modo="Reemplazar"
+            st.caption("Verificación solicitada: ingresa el total físico correcto.")
+        elif solicitud_independiente(sid,p):
+            modo="Reemplazar"
+            st.caption("Se solicitó una verificación independiente: ingresa el total completo.")
+        else:
+            def cambiar_modo():
+                for c in ("cantidad","motivo","verificado"):
+                    st.session_state.pop(base+c,None)
+            modo=st.radio("¿Qué deseas hacer?",["Sumar","Reemplazar"],index=None, key=base+"modo",horizontal=True,on_change=cambiar_modo,
+                          help="Sumar incorpora unidades adicionales. Reemplazar corrige el total y conserva las filas anteriores.")
+    else:
+        anterior=0.0
+        modo="Registrar"
+    def terminar(reabrir=False):
+        st.session_state.reconteo_activo=False
+        st.session_state.producto_pendiente=None
+        st.session_state.codigo_pendiente=""
+        st.session_state.ultimo_codigo_scan=""
+        st.session_state.modo_inventario="scanner"
+        st.session_state.pop(draft,None)
+        if reabrir:
+            preparar_siguiente_lectura("premium_barcode_scanner",codigo,continuo)
+            st.session_state["v21_sesion_guardado"]="Cantidad guardada. Escanea el siguiente producto."
+        else:
+            st.session_state.pop("pmcam_origen_premium_barcode_scanner",None)
+        st.rerun()
+
+    if modo:
+        # Cantidad fuera del formulario para mostrar total y diferencia en tiempo real;
+        # el botón confirma y guarda mediante los servicios nativos.
+        cantidad=st.number_input("Cantidad adicional encontrada" if modo=="Sumar" else "Cantidad física encontrada",
+                                 min_value=0.0,value=1.0,step=1.0,key=base+"cantidad")
+        nuevo=anterior+float(cantidad) if modo=="Sumar" else float(cantidad)
+        if not ciego and previo is not None:
+            st.metric("Nuevo total",f"{nuevo:g}")
+        critico=not zona and not ciego and sv.es_diferencia_critica(stock,nuevo,costo)
+        if critico:
+            st.warning("Diferencia significativa. Confirma que verificaste físicamente la cantidad.")
+        # Para reemplazar se exige motivo como en el flujo original; para sumar
+        # se conserva la justificación automática con cantidad añadida.
+        motivo=st.text_input("Motivo de corrección" if modo=="Reemplazar" else "Observación (opcional)",
+                             placeholder="Ej. encontré más unidades" if modo=="Sumar" else "Indica el motivo",key=base+"motivo")
+        verificado=True
+        if critico or cantidad==0 or modo=="Reemplazar":
+            verificado=st.checkbox("Confirmo que he verificado físicamente esta cantidad.",key=base+"verificado")
+        with st.expander("Método de conteo",expanded=False):
+            metodo=st.selectbox("Método",["Escáner","Búsqueda manual","Código manual"],key=base+"metodo")
+        if st.button("Guardar y continuar",type="primary",use_container_width=True,
+                     disabled=not verificado or (modo=="Reemplazar" and not motivo.strip()) or (modo=="Sumar" and cantidad<=0)):
+            try:
+                with _cerrojo(),backend()._cerrojo:
+                    refrescar_conteo_sesion()
+                    actual=sv.obtener_sesion_abierta()
+                    if not actual or str(actual["IdSesion"])!=sid:
+                        raise ValueError("La sesión ya no está abierta. No se guardó el conteo.")
+                    if zona!=st.session_state.get("zona_activa","") or (zona and sv.zona_usuario(actual,usuario) is None):
+                        raise ValueError("La zona ya no está disponible. No se guardó el conteo.")
+                    if modo=="Sumar" and solicitud_independiente(sid,p):
+                        raise ValueError("Existe una solicitud de reconteo independiente. Debes verificar y reemplazar el total.")
+                    confirmado=previo_actual()
+                    firma=firma_conteo_sesion(confirmado)
+                    if firma!=st.session_state.get(base+"firma"):
+                        st.session_state[base+"firma"]=firma
+                        raise ValueError("Otro conteo cambió el registro. Revisa el nuevo total y vuelve a confirmar.")
+                    # Nunca confiar en el total mostrado si cambió el dato previo.
+                    actual_anterior=float(confirmado.get("StockFisico",0) or 0) if confirmado else 0
+                    if modo=="Sumar" and confirmado is None:
+                        raise ValueError("Ya no hay un conteo previo para sumar.")
+                    total=actual_anterior+float(cantidad) if modo=="Sumar" else float(cantidad)
+                    obs=motivo.strip()
+                    if modo=="Sumar":
+                        obs=f"SUMA: +{cantidad:g} unidades · {obs}".strip(" ·")
+                    elif modo=="Reemplazar":
+                        obs="REEMPLAZO: "+obs
+                    if zona:
+                        sv.guardar_conteo_zona(actual,usuario,p,total,metodo,obs,confirmado is not None)
+                    else:
+                        sv.guardar_conteo(actual,usuario,p,total,metodo,obs,confirmado is not None)
+                        # Una suma sigue siendo una continuación; si la diferencia
+                        # continúa siendo crítica, deja abierta una nueva revisión.
+                        if modo=="Sumar" and sv.es_diferencia_critica(stock,total,costo):
+                            try:
+                                sv.solicitar_reconteo(actual,p,usuario,"Diferencia crítica después de sumar unidades")
+                            except Exception:
+                                st.session_state["v21_sesion_alerta"]="El conteo fue guardado, pero no se pudo generar la solicitud de reconteo. Revisa la diferencia desde Resultados."
+                terminar(reabrir=True)
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                mostrar_error_google(exc,"guardar conteo; revisa el registro antes de repetir")
+    if previo is None:
+        with st.expander("No encuentro este producto"):
+            motivo_nl=st.text_area("Dónde se buscó / motivo",key=base+"no_localizado")
+            if st.button("Registrar como no localizado",key=base+"registrar_nl"):
+                try:
+                    with _cerrojo(),backend()._cerrojo:
+                        refrescar_conteo_sesion()
+                        actual=sv.obtener_sesion_abierta()
+                        if not actual or str(actual["IdSesion"])!=sid:
+                            raise ValueError("La sesión está cerrada.")
+                        if zona and sv.zona_usuario(actual,usuario) is None:
+                            raise ValueError("La zona ya no está disponible.")
+                        sv.registrar_no_localizado(actual,p,motivo_nl)
+                    terminar()
+                except ValueError as exc:
+                    st.error(str(exc))
+    if st.button("Cancelar / volver al escáner",use_container_width=True,key=base+"cancelar"):
+        terminar()
+
+
 producto_tienda_unica._pm_original=_producto_nativo
 _conteo_mod.pantalla_producto=producto_tienda_unica
 
@@ -1607,6 +1916,20 @@ catalogo_sesion_abierta._pm_original = _cargar_inventario_original
 _conteo_mod.cargar_inventario = catalogo_sesion_abierta
 _conteo_mod.buscar_por_codigo = buscar_codigo_sesion
 _conteo_mod.buscar_productos = buscar_productos_sesion
+_scanner_sesion_original=getattr(_conteo_mod.pantalla_scanner,"_pm_original",_conteo_mod.pantalla_scanner)
+def scanner_sesion_v21(sesion=None):
+    mensaje=st.session_state.pop("v21_sesion_guardado",None)
+    if mensaje:
+        st.success(mensaje)
+    alerta=st.session_state.pop("v21_sesion_alerta",None)
+    if alerta:
+        st.warning(alerta)
+    preferencia_continua_sesion()
+    # El lector nativo usa el componente responsive y también admite código manual.
+    return _scanner_sesion_original(sesion)
+scanner_sesion_v21._pm_original=_scanner_sesion_original
+_conteo_mod.pantalla_scanner=scanner_sesion_v21
+
 
 # En una sesión sin no-localizados, el filtro nativo no puede seleccionar
 # por defecto una opción inexistente. Ajuste local a la pantalla original.
@@ -2620,7 +2943,7 @@ if not st.session_state.autenticado:
     # No dejar borradores del escáner al cerrar sesión; los conteos confirmados
     # permanecen intactos en su almacenamiento original.
     for _k in list(st.session_state.keys()):
-        if isinstance(_k, str) and (_k.startswith("pmcam_evento_") or re.fullmatch(r"esc_[0-9a-f]{16}_(codigo|cantidad|vencidas|vence|limpiar|guardado)", _k)):
+        if isinstance(_k, str) and (_k.startswith(("pmcam_evento_", "pmcam_origen_", "pmcam_reabrir_", "v21_")) or re.fullmatch(r"esc_[0-9a-f]{16}_(codigo|cantidad|vencidas|vence|limpiar|guardado)", _k)):
             st.session_state.pop(_k, None)
     try:
         pantalla_login_premium()
@@ -2716,12 +3039,12 @@ if not permitidas:
     st.stop()
 
 # --- accesos fijos, solo en celular ---
-movil = [r for r in ("Precios", "Escáner", "Sesión") if r in permitidas]
+movil = [r for r in ("Precios", "Escáner" if "Escáner" in permitidas else "Inventario", "Sesión") if r in permitidas]
 if movil:
     with st.container(key="premium_movil_nav"):
         columnas = st.columns(len(movil))
         for columna, ruta in zip(columnas, movil):
-            columna.button({"Precios":"Precio","Escáner":"Contar","Sesión":"Sesión"}[ruta],
+            columna.button({"Precios":"Precio","Escáner":"Contar","Inventario":"Contar","Sesión":"Sesión"}[ruta],
                            key=f"movil_{ruta}", use_container_width=True,
                            type="primary" if st.session_state.pagina == ruta else "secondary",
                            on_click=ir, args=(ruta,))
