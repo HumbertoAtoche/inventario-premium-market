@@ -2270,7 +2270,8 @@ def importar_catalogo(df, mapeo, archivo, offset):
                     "PRECIO VENTA": str(r["PrecioVenta"]), "PRECIO COMPRA": str(r["CostoUnitario"]),
                     "STOCK": str(r["StockSistema"])}
             productos[k] = [str(r["Producto"]), float(r["PrecioVenta"])]
-            extras[k] = {**old, "sku": str(r["CodigoProducto"]), "categoria": str(r["Categoria"]), "fila": fila}
+            extras[k] = {**old, "sku": str(r["CodigoProducto"]), "categoria": str(r["Categoria"]), "fila": fila,
+                         "fecha_vencimiento_importada": fecha_vencimiento_catalogo(f)}
         registrar_precios(anterior, productos, extras)
 
         # Conservar cada fila histórica; únicamente la última fila de cada
@@ -2587,7 +2588,7 @@ def tablero_resumen(lista, contados, vencen):
         categorias[cat] = categorias.get(cat, 0) + stock * precio
         costos[cat] = costos.get(cat, 0) + stock * a_precio(fila.get("PRECIO COMPRA", ""))
     kpis = [("Productos", f"{len(productos):,}", ""), ("Unidades en stock", f"{unidades:,.0f}", ""),
-            ("Sin stock", f"{sin_stock:,}", " alerta"), ("Vencidos o por vencer", f"{vencen:,}", " alerta")]
+            ("Sin stock", f"{sin_stock:,}", " alerta"), ("Vencidos o por vencer", f"{vencen:,}" if vencen is not None else "—", " alerta")]
     avance = round(100 * contados / len(productos)) if productos else 0
     top = sorted(categorias.items(), key=lambda x: x[1], reverse=True)[:10]
     mayor = (top[0][1] if top else 0) or 1
@@ -2613,6 +2614,317 @@ def tablero_resumen(lista, contados, vencen):
         unsafe_allow_html=True)
 
 
+# V2.2 — Control de vencimientos: observaciones por producto, fecha y lote.
+# No es un movimiento de stock ni modifica los conteos o el catálogo oficial.
+CAB_VENC = ["IdRegistro", "FechaHora", "Usuario", "CodigoBarras", "CodigoProducto",
+            "Producto", "Lote", "FechaVencimiento", "Cantidad", "Observacion"]
+TABLA_VENC = "ControlVencimientos"
+from inventario.nucleo.esquemas import TABLAS as _tablas_pm
+_tablas_pm["control_vencimientos"] = (TABLA_VENC, CAB_VENC)
+
+
+def fecha_vencimiento(valor):
+    if valor is None or pd.isna(valor):
+        return None
+    if isinstance(valor, datetime.datetime):
+        return valor.date()
+    if isinstance(valor, datetime.date):
+        return valor
+    t = str(valor).strip()
+    for formato in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.datetime.strptime(t.split(" ")[0].split("T")[0], formato).date()
+        except ValueError:
+            pass
+    return None
+
+
+def fecha_vencimiento_catalogo(fila):
+    for clave, valor in fila.items():
+        k = re.sub(r"[^a-z]", "", limpio(str(clave)))
+        if k in ("vencimiento", "fechavencimiento", "fechadevencimiento", "fechacaducidad", "caducidad"):
+            fecha = fecha_vencimiento(valor)
+            if fecha:
+                return fecha.isoformat()
+    return ""
+
+
+def cantidad_vencimiento(v):
+    try:
+        n = float(v)
+        return n if math.isfinite(n) and n >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def codigo_vencimiento(codigo, sku, lista):
+    codigo = limpiar_codigo(str(codigo or "")).upper()
+    k = codigo_actual(codigo, lista)
+    if k in lista["productos"]:
+        return k
+    sku = str(sku or "").strip().upper()
+    candidatos = [k for k,e in lista["extras"].items() if sku and str(e.get("sku","")).strip().upper() == sku]
+    return candidatos[0] if len(candidatos) == 1 else (codigo or sku)
+
+
+def registros_vencimiento():
+    b = backend()
+    if not b.existe(TABLA_VENC):
+        return []
+    ws = b.tabla(TABLA_VENC, crear=False)
+    if ws.row_values(1) != CAB_VENC:
+        raise ValueError("El control de vencimientos tiene encabezados inesperados.")
+    grid = ws.get_all_values()
+    return [dict(zip(CAB_VENC, list(r)+[""]*max(0,len(CAB_VENC)-len(r)))) for r in grid[1:]]
+
+
+def clave_vencimiento(r, lista):
+    k = codigo_vencimiento(r.get("CodigoBarras"), r.get("CodigoProducto"), lista)
+    d = fecha_vencimiento(r.get("FechaVencimiento"))
+    return k, d, str(r.get("Lote", "")).strip().casefold()
+
+
+def vigentes_vencimiento(registros, lista):
+    actuales = {}
+    for r in registros:
+        clave = clave_vencimiento(r, lista)
+        if clave[0] and clave[1] and cantidad_vencimiento(r.get("Cantidad")) is not None:
+            actuales[clave] = r
+    return actuales
+
+
+def estado_vencimiento(dias):
+    if dias < 0: return "Vencido"
+    if dias == 0: return "Vence hoy"
+    if dias <= 7: return "1 a 7 días"
+    if dias <= 15: return "8 a 15 días"
+    if dias <= 30: return "16 a 30 días"
+    return "Más de 30 días"
+
+
+def alertas_vencimiento(lista, activos, registros, entradas, lotes, fecha_hoy):
+    """Prioridad por producto/fecha: verificación manual > lotes > lector > referencia.
+    Un lote manual cerrado no vuelve a aparecer por una lectura histórica.
+    """
+    manual = vigentes_vencimiento(registros, lista)
+    filas = {}
+    fuentes_lotes = set()
+    fechas_manual = {(k,d) for k,d,_ in manual}
+    fechas_fisicas = set(fechas_manual)
+    retiradas = set()
+    def agregar(k, d, lote, cantidad, fuente, nombre="", sku=""):
+        if not k or not d:
+            return
+        extra = lista["extras"].get(k, {})
+        stock = cantidad_vencimiento(extra.get("fila",{}).get("STOCK"))
+        costo = cantidad_vencimiento(extra.get("fila",{}).get("PRECIO COMPRA"))
+        dias = (d - fecha_hoy).days
+        filas[(k,d,lote.casefold())] = {
+            "Código": k, "SKU": extra.get("sku", sku),
+            "Producto": lista["productos"].get(k, [nombre or k])[0],
+            "Lote": lote, "Vencimiento": d.isoformat(), "Días restantes": dias,
+            "Estado": estado_vencimiento(dias), "Cantidad verificada": cantidad,
+            "Stock sistema": stock, "Valor a costo (S/)": round(cantidad*costo, 2) if cantidad is not None and costo is not None else None,
+            "Origen": fuente, "Catálogo": "Activo" if k in activos else "Inactivo/no disponible"}
+    # Conservar todos los lotes distintos, sin sumar copias de la misma clave.
+    for r in lotes:
+        k = codigo_vencimiento("", r.get("CodigoProducto"), lista)
+        d = fecha_vencimiento(r.get("FechaVencimiento"))
+        lote = str(r.get("Lote","")).strip()
+        q = cantidad_vencimiento(r.get("Cantidad"))
+        if not k or not d or q is None:
+            continue
+        fechas_fisicas.add((k,d))
+        fuentes_lotes.add((k,d))
+        if (k,d,"") in manual or (k,d,lote.casefold()) in manual:
+            continue
+        if q > 0:
+            agregar(k,d,lote,q,"Lotes",sku=str(r.get("CodigoProducto","")))
+        else:
+            filas.pop((k,d,lote.casefold()),None)
+    lecturas = {}
+    for r in entradas:
+        if len(r) < 2:
+            continue
+        k = codigo_vencimiento(r[0],"",lista)
+        q = cantidad_vencimiento(r[1])
+        vencido = r[2] if len(r)>2 else False
+        d = fecha_vencimiento(r[3]) if len(r)>3 else None
+        if vencido or (q == 0 and len(r)>4 and cantidad_vencimiento(r[4])):
+            retiradas.add(k)
+        if k and d and q and not vencido:
+            fechas_fisicas.add((k,d))
+            lecturas[k,d] = lecturas.get((k,d),0) + q
+    for (k,d),q in lecturas.items():
+        if (k,d) not in fechas_manual and (k,d) not in fuentes_lotes:
+            agregar(k,d,"",q,"Conteo con lector")
+    for (k,d,lote),r in manual.items():
+        q = cantidad_vencimiento(r["Cantidad"])
+        if q > 0:
+            agregar(k,d,str(r.get("Lote","")).strip(),q,"Control manual",r.get("Producto",""),r.get("CodigoProducto",""))
+    # La fecha de una planilla no demuestra cuántas unidades caducan ese día.
+    for k in activos:
+        extra = lista["extras"].get(k,{})
+        fecha = extra.get("fecha_vencimiento_importada", fecha_vencimiento_catalogo(extra.get("fila",{})))
+        d = fecha_vencimiento(fecha)
+        if d and (k,d) not in fechas_fisicas and k not in retiradas and cantidad_vencimiento(extra.get("fila",{}).get("STOCK")) != 0:
+            agregar(k,d,"",None,"Catálogo (referencia)")
+    columnas = ["Código","SKU","Producto","Lote","Vencimiento","Días restantes","Estado","Cantidad verificada","Stock sistema","Valor a costo (S/)","Origen","Catálogo"]
+    return pd.DataFrame(sorted(filas.values(),key=lambda r:(r["Días restantes"],r["Producto"],r["Lote"])),columns=columnas)
+
+
+def cargar_alertas_vencimiento(lista=None, registros=None):
+    lista = lista if lista is not None else leer_lista(True)
+    activos = set(leer_lista()["productos"])
+    registros = registros if registros is not None else registros_vencimiento()
+    entradas = []
+    for ruta in archivos_conteo(lista):
+        with open(ruta,encoding="utf-8") as f:
+            entradas.extend(json.load(f).get("hist", []))
+    nombre_lotes, _ = _tablas_pm["lotes"]
+    lotes = datos().df("lotes").to_dict("records") if backend().existe(nombre_lotes) else []
+    return alertas_vencimiento(lista,activos,registros,entradas,lotes,hoy())
+
+
+def guardar_vencimiento(codigo, fecha, lote, cantidad, observacion, esperado=""):
+    u = st.session_state.usuario
+    if not permisos.tiene(u,"contar"):
+        raise ValueError("No tienes permiso para registrar vencimientos.")
+    q = cantidad_vencimiento(cantidad)
+    if fecha is None or q is None:
+        raise ValueError("Indica una fecha válida y una cantidad verificada.")
+    lote = str(lote).strip()
+    observacion = str(observacion).strip()
+    with _cerrojo(), backend()._cerrojo:
+        lista = leer_lista(True)
+        activos = leer_lista()["productos"]
+        if backend().existe(TABLA_VENC):
+            hoja = backend().tabla(TABLA_VENC,crear=False)
+            if hasattr(hoja,"_invalidar"):
+                hoja._invalidar()
+        actuales = vigentes_vencimiento(registros_vencimiento(),lista)
+        anterior = actuales.get((codigo,fecha,lote.casefold()))
+        if str((anterior or {}).get("IdRegistro","")) != str(esperado):
+            raise ValueError("Este lote/fecha ya existe o cambió. Selecciónalo de nuevo antes de guardar.")
+        if q > 0 and any(k == codigo and d == fecha and bool(l) != bool(lote)
+                         and cantidad_vencimiento(r.get("Cantidad")) > 0
+                         for (k,d,l),r in actuales.items()):
+            raise ValueError("Ya existe una verificación de esta fecha con otro nivel de detalle (con lote o sin lote). Cierra primero el registro anterior para no duplicar cantidades.")
+        if codigo not in activos and not anterior:
+            raise ValueError("El producto ya no está activo en el catálogo.")
+        if q == 0 and (not anterior or not observacion or not permisos.es_supervision(u)):
+            raise ValueError("Para cerrar un registro se necesita un supervisor y el motivo del retiro.")
+        extra = lista["extras"].get(codigo,{})
+        r = [os.urandom(16).hex(), ahora().isoformat(timespec="seconds"), str(u.get("Usuario",nombre_usuario())),
+             codigo, extra.get("sku",(anterior or {}).get("CodigoProducto","")),
+             lista["productos"].get(codigo,[(anterior or {}).get("Producto",codigo)])[0],
+             lote, fecha.isoformat(), q, observacion]
+        ws = backend().tabla(TABLA_VENC,CAB_VENC)
+        if ws.row_values(1) != CAB_VENC:
+            raise ValueError("No se guardó: encabezados inesperados.")
+        ws.append_row(r,value_input_option="RAW")
+
+
+def vista_vencimientos(df):
+    if permisos.es_supervision(st.session_state.usuario):
+        return df
+    return df.drop(columns=["Valor a costo (S/)","Stock sistema"],errors="ignore")
+
+
+def excel_vencimientos(hojas):
+    # Observaciones y códigos son texto, nunca fórmulas de Excel.
+    from openpyxl import load_workbook
+    libro = load_workbook(io.BytesIO(excel(hojas)))
+    for hoja in libro:
+        for fila in hoja.iter_rows(min_row=2):
+            for celda in fila:
+                if celda.data_type == "f":
+                    celda.data_type = "s"
+    f = io.BytesIO()
+    libro.save(f)
+    return f.getvalue()
+
+
+def pantalla_vencimientos():
+    titulo_simple("Vencimientos")
+    registros = registros_vencimiento()
+    lista = leer_lista(True)
+    activos = leer_lista()["productos"]
+    df = cargar_alertas_vencimiento(lista,registros)
+    st.caption("Controla las fechas por producto y lote, sin alterar el stock de tu sistema.")
+    if st.session_state.pop("v22_guardado",False):
+        st.success("Verificación guardada. El historial se conserva.")
+    tramos = [("Vencidos",df["Días restantes"]<0),("Hoy a 7 días",df["Días restantes"].between(0,7)),
+              ("8 a 15 días",df["Días restantes"].between(8,15)),("16 a 30 días",df["Días restantes"].between(16,30))]
+    for col,(titulo,filtro) in zip(st.columns(4),tramos):
+        col.metric(titulo,df.loc[filtro,"Código"].nunique(),help="Productos únicos dentro de este plazo")
+    pendientes = df[df["Días restantes"]<=30]
+    if not pendientes.empty:
+        st.warning(f"{pendientes['Código'].nunique()} productos con fecha vencida o próxima (30 días). Revisa y verifica físicamente.")
+    else:
+        st.info("No hay fechas registradas con alerta de 30 días. Esto no confirma que todo el inventario esté vigente.")
+    alertas, registrar, historial = st.tabs(["Alertas","Registrar fecha","Historial"])
+    with alertas:
+        plazo = st.selectbox("Mostrar",["Vencidos y próximos (30 días)","Solo vencidos","Hoy a 7 días","8 a 15 días","16 a 30 días","Todas las fechas"],key="v22_plazo")
+        filtros = [df["Días restantes"]<=30,df["Días restantes"]<0,df["Días restantes"].between(0,7),
+                   df["Días restantes"].between(8,15),df["Días restantes"].between(16,30),df["Días restantes"].notna()]
+        vista = df[filtros[["Vencidos y próximos (30 días)","Solo vencidos","Hoy a 7 días","8 a 15 días","16 a 30 días","Todas las fechas"].index(plazo)]]
+        buscar = st.text_input("Filtrar producto, SKU o código",key="v22_filtro")
+        if buscar.strip():
+            vista = vista[vista.apply(lambda r: limpio(buscar.strip()) in limpio(" ".join(str(r[k]) for k in ("Producto","SKU","Código"))),axis=1)] if not vista.empty else vista
+        st.caption("Cantidad vacía = fecha de referencia sin unidades verificadas. Las cantidades del lector corresponden al último conteo vigente. Si verificas manualmente una fecha, registra todos sus lotes: la verificación sustituye la lectura sin lote de esa fecha.")
+        if permisos.es_supervision(st.session_state.usuario):
+            valor = vista["Valor a costo (S/)"].sum(min_count=1)
+            st.metric("Valor referencial a costo",f"S/ {valor:,.2f}" if pd.notna(valor) else "Sin cantidad valorizable")
+        visible = vista_vencimientos(vista)
+        st.dataframe(visible,hide_index=True,use_container_width=True)
+        st.download_button("Descargar alertas (Excel)",excel_vencimientos({"Alertas":visible}),file_name="alertas_vencimientos.xlsx",mime=MIME_EXCEL,key="v22_xlsx")
+    with registrar:
+        if not permisos.tiene(st.session_state.usuario,"contar"):
+            st.info("Tu acceso es de consulta.")
+        else:
+            actuales = vigentes_vencimiento(registros,lista)
+            escaneado = camara_movil("vencimientos")
+            if escaneado:
+                st.session_state["v22_buscar"] = escaneado
+            buscar = st.text_input("Escanea o busca por nombre, SKU o código",key="v22_buscar")
+            if buscar.strip():
+                universo = {**activos, **{k:lista["productos"].get(k,[r.get("Producto",k)]) for (k,_,_),r in actuales.items()}}
+                exacto = codigo_vencimiento(buscar,"",lista)
+                opciones = [exacto] if exacto in universo else [k for k,p in universo.items() if all(t in limpio(f"{k} {p[0]} {lista['extras'].get(k,{}).get('sku','')}") for t in limpio(buscar).split())][:100]
+                if not opciones:
+                    st.info("No encontramos ese producto.")
+                else:
+                    k = st.selectbox("Producto",opciones,format_func=lambda k:f"{universo[k][0]} · {k}",key="v22_producto")
+                    existentes = [(key,r) for key,r in actuales.items() if key[0]==k]
+                    opciones_reg = ([None] if k in activos else []) + [key for key,_ in existentes]
+                    eleccion = st.selectbox("Registro",opciones_reg,format_func=lambda x: "Nuevo lote / fecha" if x is None else f"{x[1]:%d/%m/%Y} · {actuales[x].get('Lote') or 'Sin lote'} · {actuales[x]['Cantidad']} unidades",key="v22_reg_"+k)
+                    anterior = actuales.get(eleccion,{})
+                    id_anterior = str(anterior.get("IdRegistro",""))
+                    with st.form("v22_form_"+k+"_"+id_anterior):
+                        fecha = st.date_input("Fecha de vencimiento",value=eleccion[1] if eleccion else None,min_value=datetime.date(1900,1,1),max_value=datetime.date(2100,12,31),disabled=eleccion is not None)
+                        lote = st.text_input("Lote (opcional)",value=str(anterior.get("Lote","")),disabled=eleccion is not None)
+                        q = st.number_input("Cantidad física de este lote / fecha",value=None,min_value=0.0,step=1.0)
+                        nota = st.text_area("Observación / motivo de retiro")
+                        st.caption("Guarda la cantidad total verificada, no una suma. Para cerrar un registro, un supervisor debe guardar 0 e indicar el motivo. No se descuenta stock automáticamente.")
+                        enviar = st.form_submit_button("Guardar verificación",use_container_width=True)
+                    if enviar:
+                        try:
+                            guardar_vencimiento(k,fecha,lote,q,nota,id_anterior)
+                        except ValueError as exc:
+                            st.error(str(exc))
+                        else:
+                            st.session_state["v22_guardado"] = True
+                            st.rerun()
+    with historial:
+        h = pd.DataFrame(registros,columns=CAB_VENC).iloc[::-1].drop(columns=["IdRegistro"])
+        h["Cantidad"] = pd.to_numeric(h["Cantidad"],errors="coerce")
+        st.caption("Todas las verificaciones guardadas, incluso los registros cerrados con cantidad cero.")
+        st.dataframe(h,hide_index=True,use_container_width=True)
+        st.download_button("Descargar historial (Excel)",excel_vencimientos({"Historial":h}),file_name="historial_vencimientos.xlsx",mime=MIME_EXCEL,key="v22_hist_xlsx")
+
+
+
 def pantalla_panel():
     """Tablero principal; el panel original queda disponible debajo."""
     titulo_simple(f"Bienvenido, {nombre_usuario()}")
@@ -2623,29 +2935,22 @@ def pantalla_panel():
         with open(ruta, encoding="utf-8") as f:
             entradas += json.load(f)["hist"]
     conteo = resumir(entradas, lista)
-    limite = hoy() + datetime.timedelta(days=30)
-    vencen = []
-    for k, (nombre, _) in productos.items():
-        buenos, _, fecha = conteo.get(k, [0, 0, ""])
-        try:
-            if fecha:
-                dia = datetime.date.fromisoformat(fecha)
-            elif k in conteo and not buenos:
-                continue  # todo lo contado ya se retiró por vencido
-            else:
-                texto = lista.get("extras", {}).get(k, {}).get("fila", {}).get("VENCIMIENTO", "")
-                dia = datetime.datetime.strptime(texto, "%d-%m-%Y").date()
-        except ValueError:
-            continue
-        if dia <= limite:
-            vencen.append((dia, nombre, k))
+    try:
+        alertas = cargar_alertas_vencimiento()
+        vencen = alertas[alertas["Días restantes"] <= 30]
+        total_vencen = vencen["Código"].nunique()
+    except Exception as exc:
+        st.warning("No se pudieron consultar las alertas de vencimiento. Revisa la pantalla Vencimientos.")
+        errores.registrar_error("alertas de vencimientos",exc)
+        vencen = pd.DataFrame()
+        total_vencen = None
     contados = sum(k in productos for k in conteo)
     if not productos:
         st.warning("No hay un listado de productos cargado, por eso el tablero está en cero. "
                    "Súbelo en «Ajustes → Importar datos».")
-    tablero_resumen(lista, contados, len(vencen))
+    tablero_resumen(lista, contados, total_vencen)
     st.subheader("Pendientes")
-    tarjetas = [("Por vencer (30 días)", len(vencen), "Escáner", "Ir al conteo"),
+    tarjetas = [("Vencidos y próximos (30 días)", total_vencen if total_vencen is not None else "—", "Vencimientos", "Ver vencimientos"),
                 ("Sin pasar a facturación", sum(not m["hecho"] for m in lista.get("modificados", {}).values()),
                  "Modificados", "Ver modificados")]
     if "Cambios" in permitidas:
@@ -2656,11 +2961,9 @@ def pantalla_panel():
         columna.metric(rotulo, valor)
         if ruta in permitidas:
             columna.button(accion, key=f"panel_{i}", on_click=ir, args=(ruta,), use_container_width=True)
-    if vencen:
+    if not vencen.empty:
         with st.expander("Detalle de vencimientos"):
-            st.dataframe(pd.DataFrame([(f"{d:%d/%m/%Y}", n, k) for d, n, k in sorted(vencen)],
-                                      columns=["Vence", "Producto", "Código"]),
-                         hide_index=True, use_container_width=True)
+            st.dataframe(vista_vencimientos(vencen),hide_index=True,use_container_width=True)
     if st.toggle("Ver el panel anterior"):
         pantalla_inicio()
 
@@ -2687,13 +2990,13 @@ def ir(ruta):
 
 GRUPOS = {
     "Tienda": ("Precios", "Caja", "Etiquetas", "Cambios"),
-    "Inventario": ("Escáner", "Sesión", "Inventario", "Zonas", "Modificados", "Cierre"),
+    "Inventario": ("Escáner", "Sesión", "Inventario", "Vencimientos", "Zonas", "Modificados", "Cierre"),
     "Reportes": ("Inicio", "Resultados", "Análisis"),
 }
 ICONOS = {
     "Inicio": "dashboard", "Precios": "sell", "Caja": "request_quote", "Etiquetas": "label",
     "Cambios": "trending_up", "Escáner": "barcode_scanner", "Sesión": "add_box", "Inventario": "inventory_2",
-    "Zonas": "grid_view", "Modificados": "edit_note", "Resultados": "fact_check", "Análisis": "bar_chart",
+    "Vencimientos": "event", "Zonas": "grid_view", "Modificados": "edit_note", "Resultados": "fact_check", "Análisis": "bar_chart",
     "Importar datos": "upload_file", "Configuración": "settings", "Administración": "group",
     "Seguridad y respaldos": "shield", "Cierre": "task_alt",
 }
@@ -2943,7 +3246,7 @@ if not st.session_state.autenticado:
     # No dejar borradores del escáner al cerrar sesión; los conteos confirmados
     # permanecen intactos en su almacenamiento original.
     for _k in list(st.session_state.keys()):
-        if isinstance(_k, str) and (_k.startswith(("pmcam_evento_", "pmcam_origen_", "pmcam_reabrir_", "v21_")) or re.fullmatch(r"esc_[0-9a-f]{16}_(codigo|cantidad|vencidas|vence|limpiar|guardado)", _k)):
+        if isinstance(_k, str) and (_k.startswith(("pmcam_evento_", "pmcam_origen_", "pmcam_reabrir_", "v21_", "v22_")) or re.fullmatch(r"esc_[0-9a-f]{16}_(codigo|cantidad|vencidas|vence|limpiar|guardado)", _k)):
             st.session_state.pop(_k, None)
     try:
         pantalla_login_premium()
@@ -2976,6 +3279,11 @@ except Exception as exc:
 PAGINAS["Importar datos"] = ("Importar datos", pantalla_importar_unica)
 PAGINAS["Precios"] = ("Consulta de precios", pantalla_precios_actual)
 PAGINAS["Sesión"] = ("Conteo por sesión", pantalla_sesion_unica)
+
+# V2.2: consulta para los roles de inventario, actualización según permisos.
+if permisos.tiene(st.session_state.usuario, "movimientos_ver"):
+    PAGINAS["Vencimientos"] = ("Vencimientos", pantalla_vencimientos)
+    permitidas.append("Vencimientos")
 
 # El escáner usa el mismo permiso que el conteo.
 if "Sesión" in permitidas:
@@ -3039,12 +3347,12 @@ if not permitidas:
     st.stop()
 
 # --- accesos fijos, solo en celular ---
-movil = [r for r in ("Precios", "Escáner" if "Escáner" in permitidas else "Inventario", "Sesión") if r in permitidas]
+movil = [r for r in ("Precios", "Escáner" if "Escáner" in permitidas else "Inventario", "Sesión", "Vencimientos") if r in permitidas]
 if movil:
     with st.container(key="premium_movil_nav"):
         columnas = st.columns(len(movil))
         for columna, ruta in zip(columnas, movil):
-            columna.button({"Precios":"Precio","Escáner":"Contar","Inventario":"Contar","Sesión":"Sesión"}[ruta],
+            columna.button({"Precios":"Precio","Escáner":"Contar","Inventario":"Contar","Sesión":"Sesión","Vencimientos":"Vence"}[ruta],
                            key=f"movil_{ruta}", use_container_width=True,
                            type="primary" if st.session_state.pagina == ruta else "secondary",
                            on_click=ir, args=(ruta,))
