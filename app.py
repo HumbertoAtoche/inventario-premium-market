@@ -571,6 +571,8 @@ def escribir_lista(lista):
             "fecha": anterior.get("fecha", ""), "productos": anterior.get("productos", {}),
             "extras": anterior.get("extras", {})
         })
+    # Mantener metadatos de productos retirados aunque otra pantalla guarde solo activos.
+    lista["extras"] = {**anterior.get("extras", {}), **lista.get("extras", {})}
     with open(ruta_lista() + ".tmp", "w", encoding="utf-8") as f:
         json.dump(lista, f, ensure_ascii=False)
     os.replace(ruta_lista() + ".tmp", ruta_lista())
@@ -797,7 +799,7 @@ def imprimir_cambiados(codigos):
 def pantalla_cambios():
     titulo_simple("Cambios de precio")
     lista = leer_lista()
-    pendientes = {k: m for k, m in lista.get("precios", {}).items() if not m["hecho"]}
+    pendientes = {k: m for k, m in lista.get("precios", {}).items() if not m["hecho"] and m["codigo"] in lista["productos"]}
     if not pendientes:
         st.info("No hay cambios pendientes. Aparecen al subir un listado con precios distintos al anterior.")
         return
@@ -989,6 +991,13 @@ def pantalla_cierre():
     for ruta in archivos_conteo(lista):
         with open(ruta, encoding="utf-8") as f:
             entradas += json.load(f)["hist"]
+    historico = leer_lista(incluir_inactivos=True)
+    # Un retirado que ya fue contado permanece visible en el cierre del lector;
+    # no se agrega como faltante si nunca se contó.
+    for codigo in resumir(entradas, historico):
+        if codigo not in lista["productos"] and codigo in historico["productos"]:
+            lista["productos"][codigo] = historico["productos"][codigo]
+            lista["extras"][codigo] = historico["extras"][codigo]
     conteo = resumir(entradas, lista)
     if not conteo:
         st.info("Todavía no hay productos contados en «Conteo con lector».")
@@ -1113,7 +1122,8 @@ def pantalla_escaner():
     if os.path.isfile(ruta):
         registrar_conteo(ruta)
     lista = leer_lista()
-    nombres = {k: v[0] for k, v in lista["productos"].items()}
+    historico = leer_lista(incluir_inactivos=True)
+    nombres = {k: v[0] for k, v in historico["productos"].items()}
     if "aviso_edicion" in st.session_state:
         st.success(st.session_state.pop("aviso_edicion"))
 
@@ -1141,6 +1151,10 @@ def pantalla_escaner():
         enviado = st.form_submit_button("Agregar", type="primary", use_container_width=True)
     if enviado:
         entrada, error = validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy())
+        if not error:
+            k_historico = codigo_actual(entrada[0], historico)
+            if k_historico in historico["productos"] and k_historico not in lista["productos"]:
+                error = "Este producto está inactivo en Negosy. Si vuelve al catálogo, importa el listado actualizado."
         if error:
             st.error(error)
         else:
@@ -1153,13 +1167,13 @@ def pantalla_escaner():
             st.rerun()
 
     hist = leer()
-    resumen = resumir(hist, lista)
+    resumen = resumir(hist, historico)
     totales = {c: r[0] for c, r in resumen.items()}
     if not totales:
         return
 
     ultimo, cant, *resto = hist[-1]
-    ultimo = codigo_actual(ultimo, lista)
+    ultimo = codigo_actual(ultimo, historico)
     vencido, _, retiradas = resto + [False, "", 0][len(resto):]
     if vencido:  # lecturas guardadas con la versión anterior
         cant, retiradas = 0, cant
@@ -1183,7 +1197,7 @@ def pantalla_escaner():
     tarjetas = []
     for lectura in reversed(hist[-5:]):
         codigo_lectura, unidades, *datos = lectura
-        cod_actual = codigo_actual(codigo_lectura, lista)
+        cod_actual = codigo_actual(codigo_lectura, historico)
         es_vencida, _, retiradas = datos + [False, "", 0][len(datos):]
         buenas, malas = (0, unidades) if es_vencida else (unidades, retiradas)
         nombre_lectura = nombres.get(cod_actual) or cod_actual
@@ -1198,7 +1212,7 @@ def pantalla_escaner():
     st.markdown('<div class="premium-lecturas">' + ''.join(tarjetas) + '</div>', unsafe_allow_html=True)
 
     def fila(cod, total):
-        e = lista.get("extras", {}).get(cod, {})
+        e = historico.get("extras", {}).get(cod, {})
         stock = pd.to_numeric(e.get("fila", {}).get("STOCK"), errors="coerce")
         return (cod, e.get("sku", ""), nombres.get(cod, "NO ENCONTRADO" if nombres else ""), total,
                 stock, resumen[cod][1], total + resumen[cod][1] - stock, "/".join(reversed(resumen[cod][2].split("-"))))
@@ -1244,13 +1258,19 @@ permisos.filtrar_sucursales = filtrar_tienda_unica
 # repetidos, siguiendo el mismo criterio del importador original (última fila).
 _cargar_inventario_original = getattr(sv.cargar_inventario, "_pm_original", sv.cargar_inventario)
 
-def catalogo_sin_duplicados():
+def estado_activo(estado):
+    return str(estado).strip().upper() not in {"INACTIVO", "INACTIVA", "BAJA", "DESCONTINUADO", "0", "NO", "FALSE"}
+
+
+def catalogo_sin_duplicados(incluir_inactivos=False):
     d = _cargar_inventario_original()
     if d.empty:
         return d
     claves = d.apply(clave_catalogo, axis=1)
     vista=d.loc[claves.eq("") | ~claves.duplicated(keep="last")].copy()
     vista["Sucursal"]=SUCURSAL_UNICA
+    if not incluir_inactivos:
+        vista = vista[vista["Estado"].map(estado_activo)].copy()
     return vista
 
 catalogo_sin_duplicados._pm_original = _cargar_inventario_original
@@ -1304,6 +1324,36 @@ def producto_tienda_unica(producto,sesion):
 producto_tienda_unica._pm_original=_producto_nativo
 _conteo_mod.pantalla_producto=producto_tienda_unica
 
+# El universo congelado de una sesión abierta no cambia con nuevas cargas.
+def catalogo_sesion_abierta():
+    sesion = sv.obtener_sesion_abierta()
+    if not sesion:
+        return catalogo_sin_duplicados()
+    return universo_tienda_unica(sesion["IdSesion"], sesion["Sucursal"])
+
+def buscar_codigo_sesion(codigo, df=None):
+    return sv.buscar_por_codigo(codigo, catalogo_sesion_abierta() if df is None else df)
+
+def buscar_productos_sesion(texto, df=None):
+    return sv.buscar_productos(texto, catalogo_sesion_abierta() if df is None else df)
+
+catalogo_sesion_abierta._pm_original = _cargar_inventario_original
+_conteo_mod.cargar_inventario = catalogo_sesion_abierta
+_conteo_mod.buscar_por_codigo = buscar_codigo_sesion
+_conteo_mod.buscar_productos = buscar_productos_sesion
+
+# En una sesión sin no-localizados, el filtro nativo no puede seleccionar
+# por defecto una opción inexistente. Ajuste local a la pantalla original.
+from inventario.pantallas import resultados as _resultados_mod
+class _StreamlitResultados:
+    def __getattr__(self, nombre):
+        return getattr(st, nombre)
+    def multiselect(self, label, options, *args, **kwargs):
+        if label == "Estados" and kwargs.get("default") is not None:
+            options = list(options)
+            kwargs["default"] = [v for v in kwargs["default"] if v in options]
+        return st.multiselect(label, options, *args, **kwargs)
+
 def pantalla_sesion_unica():
     if sv.obtener_sesion_abierta():
         return pantalla_sesion()
@@ -1326,6 +1376,9 @@ def pantalla_sesion_unica():
 
 def diagnostico_duplicados():
     d = _cargar_inventario_original()
+    if d.empty:
+        return pd.DataFrame(), set()
+    d = d[d["Estado"].map(estado_activo)].copy()
     if d.empty:
         return pd.DataFrame(), set()
     claves = d.apply(clave_catalogo, axis=1)
@@ -1356,7 +1409,7 @@ def productos_duplicados_reales():
     raw = _cargar_inventario_original()
     if raw.empty:
         return pd.DataFrame(columns=columnas)
-    d = raw.copy()
+    d = raw[raw["Estado"].map(estado_activo)].copy()
     d["_barras"] = d["CodigoBarras"].map(lambda x: limpiar_codigo(x).upper())
     d["_sku"] = d["CodigoProducto"].map(lambda x: limpiar_codigo(x).upper())
     d["_nombre"] = d["Producto"].map(lambda x: " ".join(limpio(str(x)).split()))
@@ -1396,7 +1449,7 @@ def revisar_duplicados():
         st.download_button("Descargar duplicados (Excel)",excel({"Duplicados":duplicados}),
                            file_name="duplicados_catalogo.xlsx",mime=MIME_EXCEL,key="pm_dup_xlsx")
 
-def leer_lista():
+def leer_lista(incluir_inactivos=False):
     """Vista del catálogo oficial en el formato que usan las pantallas existentes.
     El JSON retiene historial, alias, referencias de conteos y campos propios de Negosy,
     pero nunca decide el producto, precio, costo ni stock vigente.
@@ -1405,7 +1458,7 @@ def leer_lista():
     extras_anteriores = lista.get("extras", {})
     por_sku = {str(v.get("sku", "")).strip().upper(): v for v in extras_anteriores.values() if v.get("sku")}
     productos, extras = {}, {}
-    for r in sv.cargar_inventario().to_dict("records"):
+    for r in catalogo_sin_duplicados(incluir_inactivos).to_dict("records"):
         k = clave_catalogo(r)
         if not k:
             continue
@@ -1539,91 +1592,123 @@ def convertir_catalogo_tolerante(df, mapeo, sucursal, offset):
         adv.append(f"{omitidos+len(repetidos)} filas repetidas omitidas. Se utiliza la última fila válida de cada código.")
     return out, remapeados, adv, originales
 
+def planificar_catalogo(out, mapeo, registros):
+    """Identifica cada artículo por barras o SKU, nunca por stock o precio."""
+    por_sku = {}
+    for k, r in registros.items():
+        sku = limpiar_codigo(r.get("CodigoProducto", "")).upper()
+        if sku:
+            por_sku.setdefault(sku, []).append(k)
+    plan = {}
+    for r in out.to_dict("records"):
+        fuente = clave_catalogo(r)
+        k = fuente
+        sku = limpiar_codigo(r.get("CodigoProducto", "")).upper()
+        # Si la exportación no trae barras, conservar el código conocido del SKU
+        # solamente cuando su identidad es inequívoca.
+        if k not in registros and not limpiar_codigo(r.get("CodigoBarras", "")) and sku:
+            opciones = por_sku.get(sku, [])
+            activos = [x for x in opciones if estado_activo(registros[x].get("Estado"))]
+            opciones = activos or opciones
+            if len(opciones) == 1:
+                k = opciones[0]
+                r["CodigoBarras"] = registros[k].get("CodigoBarras", "")
+            elif len(opciones) > 1:
+                raise ValueError(f"El SKU {sku} tiene varios códigos. Incluye la columna de códigos de barras.")
+        previo = registros.get(k, {})
+        if previo:
+            for campo in ("CodigoProducto", "CodigoBarras", "Descripcion", "Categoria", "Marca", "Unidad", "StockMinimo"):
+                if not mapeo.get(campo):
+                    r[campo] = previo.get(campo, "")
+            for campo in ("CodigoBarras", "CodigoProducto"):
+                if limpiar_codigo(previo.get(campo, "")).upper() == limpiar_codigo(r.get(campo, "")).upper():
+                    r[campo] = previo.get(campo, "")
+        r.update(Sucursal=SUCURSAL_UNICA, Estado="ACTIVO")
+        k = clave_catalogo(r)
+        if k in plan:
+            raise ValueError(f"Varias filas del archivo coinciden con el código {k}. Revisa sus identificadores.")
+        plan[k] = (r, fuente)
+    return plan
+
+
+def resumen_sincronizacion(plan, registros):
+    activos = {k for k, r in registros.items() if estado_activo(r.get("Estado"))}
+    nuevos = set(plan)
+    return {"nuevos": len(nuevos - registros.keys()),
+            "actualizados": len(nuevos & activos),
+            "reactivados": len((nuevos & registros.keys()) - activos),
+            "inactivados": len(activos - nuevos)}
+
+
 def importar_catalogo(df, mapeo, archivo, offset):
-    """Actualiza una sola vez la tabla Inventario. Conserva los códigos no incluidos.
-    Los campos adicionales del archivo se guardan únicamente para los formatos de Negosy.
-    """
+    """Sincroniza una exportación completa sin eliminar filas ni históricos."""
     if not permisos.tiene(st.session_state.usuario, "importar"):
         raise ValueError("No tienes permiso para importar.")
     with _cerrojo(), backend()._cerrojo:
+        ws = tabla("inventario")
+        if hasattr(ws, "_invalidar"):
+            ws._invalidar()
         sv.cargar_inventario.clear()
-        anterior = leer_lista()
-        inventario = sv.cargar_inventario()
-        inventario_original = _cargar_inventario_original()
-        # Una tienda: conservar el nombre de la sucursal original, sin selector.
-        sucursal = SUCURSAL_UNICA
+        anterior = leer_lista(incluir_inactivos=True)
         mapeo = dict(mapeo, Sucursal=None)
-        out, errores, advertencias, fuentes = convertir_catalogo_tolerante(df, mapeo, sucursal, offset)
+        out, errores, advertencias, fuentes = convertir_catalogo_tolerante(df, mapeo, SUCURSAL_UNICA, offset)
         if errores or out.empty:
-            raise ValueError("Hay filas inválidas; corrige el archivo antes de confirmar.")
-        # No reemplazar datos por ceros si el archivo trae columnas incompletas.
+            raise ValueError("Hay filas inválidas o el archivo está vacío; el catálogo no se modificó.")
         for c in ("StockSistema", "CostoUnitario", "PrecioVenta"):
-            if not mapeo.get(c) or any(not str(f.get(mapeo[c],"")).strip() for f in fuentes.values()):
+            if not mapeo.get(c) or any(not str(f.get(mapeo[c], "")).strip() for f in fuentes.values()):
                 raise ValueError("Incluye stock, precio de compra y precio de venta en todas las filas (0 si corresponde).")
-        previos = {clave_catalogo(r):r for r in inventario.to_dict("records")}
-        por_sku = {}
-        for k,r in previos.items():
-            sku=str(r.get("CodigoProducto","")).strip().upper()
-            if sku:
-                por_sku.setdefault(sku,set()).add(k)
-        omitidos_sku=[]
-        filas_validas=[]
-        for i,r in out.iterrows():
-            k=clave_catalogo(r)
-            sku=str(r["CodigoProducto"]).strip().upper()
-            # Un SKU con distinto código nuevo no debe detener los demás productos.
-            if sku and sku in por_sku and k not in por_sku[sku] and k not in previos:
-                omitidos_sku.append(k)
-                continue
-            filas_validas.append(i)
-        out=out.loc[filas_validas].reset_index(drop=True)
-        if out.empty:
-            raise ValueError("No hay productos para actualizar; revisa los SKU con códigos nuevos.")
-        # El código oficial existente conserva su escritura original para que
-        # el importador no cree otra fila por diferencias de mayúsculas.
-        for i,r in out.iterrows():
-            previo=previos.get(clave_catalogo(r))
-            if previo:
-                if limpiar_codigo(previo.get("CodigoBarras","")).upper()==limpiar_codigo(r.get("CodigoBarras","")).upper():
-                    out.at[i,"CodigoBarras"]=previo["CodigoBarras"]
-                if limpiar_codigo(previo.get("CodigoProducto","")).upper()==limpiar_codigo(r.get("CodigoProducto","")).upper():
-                    out.at[i,"CodigoProducto"]=previo["CodigoProducto"]
-        for i, r in out.iterrows():
-            previo = previos.get(clave_catalogo(r))
-            if previo:
-                for campo in ("CodigoProducto","CodigoBarras","Descripcion","Categoria","Marca","Unidad","Estado","StockMinimo"):
-                    if not mapeo.get(campo):
-                        out.at[i, campo] = previo[campo]
-        # Preparar metadatos y bitácora antes de escribir. Nunca se borran los conteos.
-        productos = dict(anterior["productos"])
-        extras = dict(anterior.get("extras", {}))
-        for i, r in out.iterrows():
+
+        grid = ws.get_all_values()
+        if not grid or not set(HEADERS_INVENTARIO).issubset(grid[0]):
+            raise ValueError("La tabla Inventario no tiene las columnas originales. No se modificó.")
+        head = grid[0]
+        filas = [dict(zip(head, list(r)+[""]*max(0,len(head)-len(r)))) for r in grid[1:]]
+        indices = {}
+        for i, r in enumerate(filas):
             k = clave_catalogo(r)
-            f = {str(c):str(v).strip() for c,v in fuentes[k].items()}
-            old = extras.get(k, {})
+            if k:
+                indices.setdefault(k, []).append(i)
+        registros = {k: filas[ii[-1]] for k, ii in indices.items()}
+        plan = planificar_catalogo(out, mapeo, registros)
+        res = resumen_sincronizacion(plan, registros)
+        productos, extras = {}, {}
+        for k, (r, fuente) in plan.items():
+            f = {str(c): str(v).strip() for c,v in fuentes[fuente].items()}
+            old = anterior.get("extras", {}).get(k, {})
             fila = {**old.get("fila", {}), **f,
                     "CODIGO BARRAS": str(r["CodigoBarras"]), "SKU": str(r["CodigoProducto"]),
                     "PRODUCTO": str(r["Producto"]), "CATEGORÍA": str(r["Categoria"]),
                     "PRECIO VENTA": str(r["PrecioVenta"]), "PRECIO COMPRA": str(r["CostoUnitario"]),
                     "STOCK": str(r["StockSistema"])}
-            productos[k] = [str(r["Producto"]),float(r["PrecioVenta"])]
-            extras[k] = {**old,"sku":str(r["CodigoProducto"]),"categoria":str(r["Categoria"]),"fila":fila}
+            productos[k] = [str(r["Producto"]), float(r["PrecioVenta"])]
+            extras[k] = {**old, "sku": str(r["CodigoProducto"]), "categoria": str(r["Categoria"]), "fila": fila}
         registrar_precios(anterior, productos, extras)
-        if not inventario_original.empty and inventario_original["Sucursal"].astype(str).str.strip().ne(sucursal).any():
-            ws=tabla("inventario")
-            grid=ws.get_all_values()
-            pos=grid[0].index("Sucursal")
-            col=num_a_col(pos+1)
-            valores=[[sucursal] for r in grid[1:]]
+
+        # Conservar cada fila histórica; únicamente la última fila de cada
+        # código puede estar activa. Nunca sumar stock de cargas sucesivas.
+        res["copias_archivadas"] = 0
+        for k, ii in indices.items():
+            for i in ii:
+                r = filas[i]
+                if i == ii[-1] and k in plan:
+                    r.update(plan[k][0])
+                else:
+                    if i != ii[-1] and estado_activo(r.get("Estado")):
+                        res["copias_archivadas"] += 1
+                    r["Estado"] = "INACTIVO"
+                r["Sucursal"] = SUCURSAL_UNICA
+        nuevos = [[r.get(c, "") for c in head] for k,(r,_) in plan.items() if k not in indices]
+        valores = [[r.get(c, "") for c in head] for r in filas]
+        # Escribir altas antes de desactivar anteriores; no se vacía la hoja.
+        # Una repetición tras un fallo remoto vuelve a identificar las altas.
+        try:
+            for i in range(0, len(nuevos), 300):
+                ws.append_rows(nuevos[i:i+300], value_input_option="RAW")
             if valores:
-                ws.update(f"{col}2:{col}{len(grid)}",valores,value_input_option="RAW")
-                sv.cargar_inventario.clear()
-        res = imp.escribir_productos(datos(), out, "actualizar")
-        res["sku_omitidos"] = omitidos_sku
-        sv.actualizar_datos()
-        # La lista nueva es oficial; conserva pendientes anteriores y marca
-        # únicamente los que efectivamente ya aparecen en el archivo importado.
-        anterior.update(fecha=ahora().strftime("%d/%m/%Y"),productos=productos,extras=extras)
+                ws.update(f"A2:{num_a_col(len(head))}{len(grid)}", valores, value_input_option="RAW")
+        finally:
+            sv.actualizar_datos()
+        anterior.update(fecha=ahora().strftime("%d/%m/%Y"), productos=productos, extras=extras)
         for clave, m in anterior.get("modificados", {}).items():
             if m["hecho"]:
                 continue
@@ -1632,7 +1717,7 @@ def importar_catalogo(df, mapeo, archivo, offset):
                 m["hecho"] = True
         escribir_lista(anterior)
         st.session_state.pop("precio_producto", None)
-        sv.registrar_auditoria("IMPORTACION_PRODUCTOS", f"Catálogo único · {archivo} · {res}")
+        sv.registrar_auditoria("IMPORTACION_PRODUCTOS", f"Sincronización catálogo · {archivo} · {res}")
         return res
 
 
@@ -1671,12 +1756,29 @@ def cargar_lista(abierto=True):
     for a in adv[:5]:
         st.caption(a)
     st.dataframe(vista[["CodigoBarras","CodigoProducto","Producto","StockSistema","CostoUnitario","PrecioVenta"]].head(15),hide_index=True,use_container_width=True)
-    if st.button("Actualizar catálogo",type="primary",key="catalogo_confirmar"):
+    if vista.empty:
+        st.warning("El archivo debe contener al menos un producto válido.")
+        return
+    try:
+        registros = {clave_catalogo(r): r for r in catalogo_sin_duplicados(True).to_dict("records") if clave_catalogo(r)}
+        resumen = resumen_sincronizacion(planificar_catalogo(vista, mapeo, registros), registros)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    cols = st.columns(4)
+    for col, etiqueta, clave in zip(cols, ("Nuevos", "A actualizar", "Reactivados", "A inactivar"),
+                                    ("nuevos", "actualizados", "reactivados", "inactivados")):
+        col.metric(etiqueta, resumen[clave])
+    # Vincular confirmación al contenido y mapeo: cambiar el archivo exige revisar de nuevo.
+    firma = hashlib.sha256(archivo.getvalue() + repr((h, sorted(mapeo.items()))).encode()).hexdigest()
+    completo = st.checkbox("Confirmo que este archivo contiene el catálogo completo de Negosy. Los productos que no aparezcan quedarán inactivos, sin borrar su historial.",
+                           key="catalogo_completo_"+firma)
+    if st.button("Actualizar catálogo",type="primary",key="catalogo_confirmar",disabled=not completo):
         try:
             res=importar_catalogo(df,mapeo,archivo.name,h+2)
-            st.success(f"Catálogo actualizado: {res['nuevos']} nuevos y {res['actualizados']} actualizados. Ya disponible en todas las pantallas.")
-            if res.get("sku_omitidos"):
-                st.warning("Se omitieron códigos nuevos asociados a SKU existentes para evitar duplicarlos: "+", ".join(res["sku_omitidos"][:20]))
+            st.success(f"Catálogo sincronizado: {res['nuevos']} nuevos, {res['actualizados']} actualizados, {res['reactivados']} reactivados y {res['inactivados']} inactivos.")
+            if res["copias_archivadas"]:
+                st.info(f"Se desactivaron {res['copias_archivadas']} copias repetidas anteriores, sin eliminar sus filas.")
         except ValueError as exc:
             st.error(str(exc))
 
@@ -1690,6 +1792,16 @@ def pantalla_importar_unica():
     with productos:
         cargar_lista()
         revisar_duplicados()
+        historico = catalogo_sin_duplicados(True)
+        inactivos = historico[~historico["Estado"].map(estado_activo)].copy()
+        if not inactivos.empty:
+            with st.expander(f"Productos inactivos ({len(inactivos):,})"):
+                st.caption("No forman parte del catálogo vigente. Si vuelven a aparecer en Negosy, se reactivan automáticamente.")
+                reporte = inactivos[["CodigoBarras","CodigoProducto","Producto","StockSistema","PrecioVenta"]].rename(
+                    columns={"StockSistema":"Último stock registrado","PrecioVenta":"Último precio registrado"})
+                st.dataframe(reporte,hide_index=True,use_container_width=True)
+                st.download_button("Descargar inactivos (Excel)",excel({"Inactivos":reporte}),
+                                   file_name="productos_inactivos.xlsx",mime=MIME_EXCEL,key="pm_inactivos_xlsx")
         st.divider()
         with st.expander("Corregir un producto del catálogo",expanded=bool(st.session_state.get("catalogo_editar"))):
             codigo=st.text_input("Código de barras o SKU",key="catalogo_editar")
@@ -1944,7 +2056,7 @@ def pantalla_panel():
                  "Modificados", "Ver modificados")]
     if "Cambios" in permitidas:
         tarjetas.insert(0, ("Cambios de precio pendientes",
-                            sum(not m["hecho"] for m in lista.get("precios", {}).values()),
+                            sum(not m["hecho"] and m["codigo"] in productos for m in lista.get("precios", {}).values()),
                             "Cambios", "Revisar precios"))
     for i, (columna, (rotulo, valor, ruta, accion)) in enumerate(zip(st.columns(len(tarjetas)), tarjetas)):
         columna.metric(rotulo, valor)
@@ -2195,6 +2307,7 @@ for _nombre_modulo,_modulo_descargas in list(sys.modules.items()):
     if _nombre_modulo.startswith("inventario.pantallas.") and _modulo_descargas is not None:
         if getattr(_modulo_descargas,"st",None) is not None:
             _modulo_descargas.st=st
+_resultados_mod.st = _StreamlitResultados()
 
 
 for _k, _v in {"autenticado": False, "usuario": None, "pagina": "Precios", "gs_q": ""}.items():
