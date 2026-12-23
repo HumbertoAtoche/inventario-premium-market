@@ -33,6 +33,12 @@ try:
 except Exception:
     pass
 
+# Al ingresar, Streamlit mantiene la portada anterior mientras carga la app.
+# Se oculta de inmediato para que el logo no quede ocupando la pantalla.
+if st.session_state.get("autenticado"):
+    st.markdown("<style>.st-key-premium_portada, .premium-login-footer {display:none !important;}</style>",
+                unsafe_allow_html=True)
+
 from inventario.navegacion import _cerrar_sesion
 from inventario.nucleo import errores, permisos
 from inventario.pantallas.acceso import asistente_inicial, necesita_asistente, pantalla_login
@@ -605,7 +611,7 @@ def pantalla_login_premium():
             tipo = mimetypes.guess_type(ruta)[0] or "image/png"
             with open(ruta, "rb") as f:
                 datos = base64.b64encode(f.read()).decode("ascii")
-            logo = f'<img src="data:{tipo};base64,{datos}" alt="{nombre}">'
+            logo = f'<img src="data:{tipo};base64,{datos}" alt="{nombre}" style="width:178px;max-width:80%;height:70px;object-fit:contain">'
         except OSError:
             pass
     marca = logo or f"<strong>{nombre}</strong>"
