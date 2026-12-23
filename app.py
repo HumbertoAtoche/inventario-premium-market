@@ -284,6 +284,24 @@ CSS = """
 .dona span { background: #fff; width: 96px; height: 96px; border-radius: 50%; display: grid; place-items: center; font-size: 1.4rem; font-weight: 700; }
 .barra { display: grid; grid-template-columns: 38% 1fr auto; gap: 8px; align-items: center; font-size: .76rem; margin-top: 8px; }
 .barra i { display: block; height: 9px; border-radius: 5px; background: #527f99; }
+html body .stApp section[data-testid="stSidebar"][data-testid="stSidebar"] { background: #27536b !important; background-image: none !important; }
+html body .stApp section[data-testid="stSidebar"] > div, html body .stApp [data-testid="stSidebarContent"] { background: transparent !important; }
+html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button { background: transparent !important; min-height: 34px !important; }
+html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button * { color: #eef6fa !important; opacity: 1 !important; }
+html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #eaf2f7 !important; }
+html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #173b4f !important; }
+.avatar { width: 58px; height: 58px; border-radius: 50%; background: #eaf2f7; color: #173b4f !important; display: grid; place-items: center; margin: 0 auto 6px; font-size: 1.4rem; font-weight: 700; }
+.stApp .usuario { text-align: center; }
+.tablero-2 { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.3fr) minmax(0,1.3fr); gap: 14px; color: #173b4f; margin-bottom: 14px; }
+.tablero-2 .top { grid-column: 3; grid-row: 1 / span 2; }
+.tablero-2 .ancha { grid-column: 1 / span 2; }
+.columnas { display: flex; align-items: flex-end; gap: 12px; height: 170px; margin-top: 12px; }
+.columnas > div { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; text-align: center; font-size: .7rem; }
+.columnas p { display: flex; align-items: flex-end; justify-content: center; gap: 3px; height: 140px; margin: 0; }
+.columnas i { width: 40%; max-width: 22px; background: #527f99; border-radius: 4px 4px 0 0; }
+.columnas i + i { background: #d98b6c; }
+.columnas span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 1100px) { .tablero-2 { grid-template-columns: minmax(0,1fr); } .tablero-2 > div { grid-column: auto !important; grid-row: auto !important; } }
 </style>
 """
 
@@ -1391,7 +1409,14 @@ def hoy():
 
 def nombre_usuario():
     u = st.session_state.usuario
-    return str((u.get("nombre") or u.get("usuario") or "") if isinstance(u, dict) else u)
+    if isinstance(u, str):
+        return u
+    datos = u if hasattr(u, "get") else getattr(u, "__dict__", {})
+    datos = {str(k).lower(): v for k, v in datos.items()}
+    for clave in ("nombre", "nombre_completo", "name", "usuario", "username", "email", "correo"):
+        if datos.get(clave):
+            return str(datos[clave])
+    return "equipo"
 
 
 def excel_reporte(hojas, titulo, firmas=False):
@@ -1437,7 +1462,7 @@ def excel_reporte(hojas, titulo, firmas=False):
 def tablero_resumen(lista, contados, vencen):
     """Indicadores y gráficos calculados solo con datos de la lista."""
     productos = lista["productos"]
-    unidades, sin_stock, venta, costo, categorias = 0, 0, 0, 0, {}
+    unidades, sin_stock, venta, costo, categorias, costos = 0, 0, 0, 0, {}, {}
     for k, (_, precio) in productos.items():
         extra = lista.get("extras", {}).get(k, {})
         fila = extra.get("fila", {})
@@ -1451,6 +1476,7 @@ def tablero_resumen(lista, contados, vencen):
         costo += stock * a_precio(fila.get("PRECIO COMPRA", ""))
         cat = extra.get("categoria") or "Sin categoría"
         categorias[cat] = categorias.get(cat, 0) + stock * precio
+        costos[cat] = costos.get(cat, 0) + stock * a_precio(fila.get("PRECIO COMPRA", ""))
     kpis = [("Productos", f"{len(productos):,}", ""), ("Unidades en stock", f"{unidades:,.0f}", ""),
             ("Sin stock", f"{sin_stock:,}", " alerta"), ("Vencidos o por vencer", f"{vencen:,}", " alerta")]
     avance = round(100 * contados / len(productos)) if productos else 0
@@ -1459,16 +1485,22 @@ def tablero_resumen(lista, contados, vencen):
     barras = "".join(f'<div class="barra"><span>{html.escape(str(c))}</span>'
                      f'<div><i style="width:{100 * v / mayor:.0f}%"></i></div><span>S/ {v:,.0f}</span></div>'
                      for c, v in top) or "<p>El listado no tiene datos de stock.</p>"
+    techo = max([mayor] + [costos[c] for c, _ in top[:6]])
+    grupos = "".join(f'<div><p><i style="height:{100 * v / techo:.0f}%" title="Venta S/ {v:,.0f}"></i>'
+                     f'<i style="height:{100 * costos[c] / techo:.0f}%" title="Compra S/ {costos[c]:,.0f}"></i></p>'
+                     f'<span>{html.escape(str(c))}</span></div>' for c, v in top[:6])
     st.markdown(
         '<div class="tablero fila-kpi">'
         + "".join(f'<div class="caja kpi{c}"><b>{v}</b>{r}</div>' for r, v, c in kpis)
-        + '</div><div class="tablero fila-graf">'
-        f'<div class="caja"><strong>Valor del inventario</strong><p>A precio de venta</p><h3>S/ {venta:,.2f}</h3>'
-        f'<p>A precio de compra</p><h3>S/ {costo:,.2f}</h3></div>'
+        + '</div><div class="tablero-2">'
+        f'<div class="caja"><strong>Valor del inventario</strong><p>A precio de venta</p><h3>S/ {venta:,.0f}</h3>'
+        f'<p>A precio de compra</p><h3>S/ {costo:,.0f}</h3></div>'
         f'<div class="caja"><strong>Avance del conteo</strong>'
         f'<div class="dona" style="background:conic-gradient(#527f99 {avance}%, #c5d9e4 0)"><span>{avance}%</span></div>'
         f'<div style="text-align:center">{contados} de {len(productos)} productos</div></div>'
-        f'<div class="caja"><strong>Top 10 categorías por valor</strong>{barras}</div></div>',
+        f'<div class="caja top"><strong>Top 10 categorías por valor</strong>{barras}</div>'
+        f'<div class="caja ancha"><strong>Venta (azul) y compra (naranja) por categoría</strong>'
+        f'<div class="columnas">{grupos}</div></div></div>',
         unsafe_allow_html=True)
 
 
@@ -1499,6 +1531,9 @@ def pantalla_panel():
         if dia <= limite:
             vencen.append((dia, nombre, k))
     contados = sum(k in productos for k in conteo)
+    if not productos:
+        st.warning("No hay un listado de productos cargado, por eso el tablero está en cero. "
+                   "Súbelo en «Cotizaciones».")
     tablero_resumen(lista, contados, len(vencen))
     st.subheader("Pendientes")
     tarjetas = [("Por vencer (30 días)", len(vencen), "Escáner", "Ir al conteo"),
@@ -1553,12 +1588,10 @@ ICONOS = {
 
 
 def datos_usuario():
-    usuario = st.session_state.usuario
-    if isinstance(usuario, dict):
-        usuario = usuario.get("nombre") or usuario.get("usuario") or ""
+    usuario = nombre_usuario()
     sucursal = st.session_state.get("sucursal")
     detalle = sucursal if isinstance(sucursal, str) else "Usuario conectado"
-    st.markdown(f'<div class="usuario"><strong>{html.escape(str(usuario))}</strong>'
+    st.markdown(f'<div class="usuario"><div class="avatar">{html.escape(usuario[:1].upper())}</div><strong>{html.escape(str(usuario))}</strong>'
                 f'<span>{html.escape(detalle)}</span></div>', unsafe_allow_html=True)
 
 
@@ -1669,6 +1702,7 @@ st.markdown(CSS, unsafe_allow_html=True)
 # --- menú lateral (en celular se abre con la flecha de arriba) ---
 with st.sidebar:
     cabecera()
+    datos_usuario()
     principales = []
     for grupo, rutas in GRUPOS.items():
         visibles = [r for r in rutas if r in permitidas]
@@ -1683,7 +1717,6 @@ with st.sidebar:
             for ruta in ajustes:
                 boton(ruta, st, "menu")
     st.divider()
-    datos_usuario()
     if st.button("Cerrar sesión", key="salir", icon=":material/logout:", use_container_width=True):
         _cerrar_sesion("cierre voluntario")
         st.rerun()
