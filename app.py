@@ -11,6 +11,9 @@ import os
 import re
 import sys
 import threading
+import tempfile
+import shutil
+import importlib.util
 import time
 import unicodedata
 from zoneinfo import ZoneInfo
@@ -326,6 +329,65 @@ html body .stApp section[data-testid="stSidebar"] .avatar { border: 3px solid #2
 """
 
 
+# Ajustes de pantalla estrecha: la navegación no tapa el visor y los
+# controles, precios y tablas permanecen dentro del ancho útil.
+CSS_MOVIL_FINAL = """
+<style>
+.stApp iframe[title*="premium_camera_movil"] {
+    width:100%!important;max-width:100%!important;display:block;border:0!important;
+}
+.stApp [class*="st-key-camera_"] {width:100%!important;min-width:0!important;max-width:100%!important;}
+.stApp [class*="st-key-camera_"] [data-testid="stCustomComponentV1"] {max-width:100%;min-width:0;}
+@media (max-width:900px) {
+    html {-webkit-text-size-adjust:100%;text-size-adjust:100%;}
+    .stApp :is([data-testid="stMain"],[data-testid="stMainBlockContainer"],.block-container) {min-width:0!important;max-width:100%!important;}
+    .stApp [data-testid="stMainBlockContainer"] {
+        padding: max(3.4rem,calc(env(safe-area-inset-top,0px) + 3rem)) max(12px,env(safe-area-inset-right,0px)) calc(28px + env(safe-area-inset-bottom,0px)) max(12px,env(safe-area-inset-left,0px))!important;
+        width:100%!important;box-sizing:border-box!important;overflow-x:clip!important;
+    }
+    .stApp [data-testid="stMain"] :is([data-testid="stVerticalBlock"],[data-testid="stVerticalBlockBorderWrapper"],[data-testid="stElementContainer"],[data-testid="stColumn"],[data-testid="stCustomComponentV1"],[data-testid="stMarkdownContainer"],[data-testid="stForm"],[data-testid="stExpander"],[data-testid="stDataFrame"],[data-testid="stDataEditor"],[data-testid="stPlotlyChart"]) {min-width:0!important;max-width:100%!important;box-sizing:border-box!important;}
+    .stApp [data-testid="stMain"] [data-testid="stHorizontalBlock"] {flex-direction:column!important;flex-wrap:nowrap!important;align-items:stretch!important;gap:8px!important;}
+    .stApp [data-testid="stMain"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {width:100%!important;flex:1 1 auto!important;min-width:0!important;max-width:100%!important;}
+    .stApp :is(.st-key-premium_movil_nav,[data-testid="stVerticalBlockBorderWrapper"]:has(> .st-key-premium_movil_nav)) {display:flex!important;position:static!important;top:auto!important;padding:0!important;z-index:auto!important;background:transparent!important;min-width:0!important;width:100%!important;}
+    .stApp [data-testid="stMain"] .st-key-premium_movil_nav [data-testid="stHorizontalBlock"] {flex-direction:row!important;gap:6px!important;}
+    .stApp [data-testid="stMain"] .st-key-premium_movil_nav [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {flex:1 1 0!important;width:0!important;min-width:0!important;}
+    .stApp .st-key-premium_movil_nav button {padding:8px 4px!important;min-height:48px!important;}
+    .stApp .st-key-premium_movil_nav button p {font-size:.82rem!important;line-height:1.1!important;}
+    .stApp [data-testid="stMain"] button {white-space:normal!important;overflow-wrap:anywhere!important;min-height:46px;}
+    .stApp [data-testid="stMain"] :is(input,textarea,[role="combobox"]) {font-size:16px!important;max-width:100%!important;}
+    .stApp [data-testid="stMain"] :is([data-baseweb="input"],[data-baseweb="select"],[data-testid="stNumberInput"],[data-testid="stDateInput"],[data-testid="stTextInput"]) {min-width:0!important;max-width:100%!important;}
+    .stApp [data-testid="stMain"] [data-testid="stMarkdownContainer"] :is(p,li,h1,h2,h3,h4) {overflow-wrap:anywhere;}
+    .stApp [data-testid="stMain"] :is(.card,.mobile-note,.price-hero,.price-info-item,.etiqueta,.caja,.kpi) {max-width:100%!important;min-width:0!important;box-sizing:border-box!important;overflow-wrap:anywhere;}
+    .stApp .price-hero {padding:20px 12px!important;}
+    .stApp .price-value {font-size:clamp(2rem,10vw,3.4rem)!important;line-height:1.15!important;overflow-wrap:anywhere;}
+    .stApp .price-label {font-size:clamp(1rem,5vw,1.3rem)!important;overflow-wrap:anywhere;}
+    .stApp .price-info-grid {grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:8px!important;}
+    .stApp .price-info-item .val {overflow-wrap:anywhere;}
+    .stApp .fila-kpi {grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:8px!important;}
+    .stApp .fila-kpi .caja {padding:12px!important;}
+    .stApp .fila-kpi .kpi b {font-size:clamp(1.25rem,6vw,1.7rem)!important;}
+    .stApp .fila-graf {grid-template-columns:minmax(0,1fr)!important;}
+    .stApp .barra {grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;}
+    .stApp .titulo {font-size:1.35rem!important;padding:10px 12px!important;margin:0!important;}
+    .stApp [data-testid="stMain"] :is([data-testid="stTable"],[data-testid="stDataFrame"],[data-testid="stDataEditor"]) {overflow-x:auto!important;}
+    .stApp [data-testid="stMain"] [data-testid="stTabs"] [role="tablist"] {max-width:100%;overflow-x:auto!important;}
+    /* Streamlit desplaza el panel cerrado 300px. El ancho anterior de 330px
+       dejaba 30px sobre la pantalla. Mantener igual el ancho y el desplazamiento. */
+    .stApp [data-testid="stSidebar"] {width:300px!important;max-width:min(88vw,300px)!important;border-right:0!important;}
+    .stApp .st-key-pm_precios [data-testid="stHorizontalBlock"] {flex-direction:row!important;gap:8px!important;}
+    .stApp .st-key-pm_precios [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {flex:1 1 0!important;width:0!important;min-width:0!important;}
+    .stApp .st-key-pm_precios :is([data-testid="stDivider"],[data-testid="stElementContainer"]:has(hr),[data-testid="stElementContainer"]:has(.mobile-note)) {display:none!important;}
+    .stApp .st-key-pm_precios [data-testid="stButton"] button {padding:8px!important;}
+    .stApp .st-key-pm_precios .mobile-note {font-size:.83rem!important;padding:8px!important;}
+    .stApp .st-key-premium_portada {width:100%!important;max-width:420px!important;padding:16px!important;}
+}
+@media(max-width:360px) {
+    .stApp .price-info-grid {grid-template-columns:minmax(0,1fr)!important;}
+    .stApp .st-key-premium_movil_nav button [data-testid="stIconMaterial"] {display:none!important;}
+}
+</style>
+"""
+
 # La portada se aplica únicamente mientras no hay una sesión autenticada.
 # El módulo de acceso sigue siendo responsable de validar las credenciales,
 # seleccionar la empresa y mantener todas las reglas de seguridad.
@@ -530,6 +592,7 @@ CSS_PORTADA = """
 def pantalla_login_premium():
     """Portada corporativa; conserva el formulario nativo y su autenticación."""
     st.markdown(CSS_PORTADA, unsafe_allow_html=True)
+    st.markdown(CSS_MOVIL_FINAL, unsafe_allow_html=True)
     ruta = os.path.join(BASE_DIR, _est.logo_ruta) if _est.logo_ruta else ""
     nombre = html.escape(str(_est.nombre))
     logo = ""
@@ -1098,6 +1161,205 @@ def validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy):
     return [codigo, buenas, False, vence.isoformat() if vence and buenas else "", vencidas], None
 
 
+# Escáner responsive: reutiliza el motor local de streamlit-qrcode-scanner,
+# no necesita otro paquete; no descarga scripts de internet ni envía imágenes.
+_CAMARA_HTML = r"""<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Cámara de códigos de barras</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;width:100%;max-width:100%;background:transparent;font:15px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#202020}
+#app{width:100%;max-width:520px;margin:0 auto;border:1px solid #dededc;background:#fff;border-radius:12px;padding:12px;display:grid;gap:10px}
+#reader{position:relative!important;width:100%!important;max-width:100%;min-width:0;overflow:hidden;border:0!important;border-radius:8px;background:#101820;color:white;line-height:0}
+#reader video{display:block!important;max-width:100%!important;width:100%!important;height:auto!important;object-fit:contain;position:relative!important;top:0!important;left:0!important}
+#reader canvas{max-width:100%}
+#reader[hidden],button[hidden],label[hidden]{display:none!important}
+#status{margin:0;font-size:13px;line-height:1.4;color:#555;overflow-wrap:anywhere}
+#status.error{color:#a91b24}
+.actions{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
+button,label.photo{width:100%;min-height:48px;border:1px solid #e2e2e2;background:#fff;border-radius:8px;color:#222;font:600 14px system-ui,sans-serif;display:flex;align-items:center;justify-content:center;gap:6px;padding:10px 6px;cursor:pointer;text-align:center;touch-action:manipulation}
+#stop{grid-column:1/-1}
+button.primary{background:#d32630;border-color:#d32630;color:#fff}
+button:disabled,label.disabled{opacity:.5;cursor:default}
+button:focus-visible,label.photo:focus-within{outline:3px solid #27536b;outline-offset:2px}
+#file{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+@media(max-width:330px){#app{padding:8px}.actions{grid-template-columns:1fr}}
+</style>
+<script src="html5-qrcode.min.js"></script>
+</head>
+<body><main id="app">
+<div id="reader" hidden></div>
+<p id="status" role="status" aria-live="polite">Usa la cámara trasera y coloca el código de barras dentro del recuadro.</p>
+<div class="actions" id="actions">
+<button id="start" class="primary" type="button">Abrir cámara</button>
+<button id="stop" type="button" hidden>Cerrar cámara</button>
+<label class="photo" id="photo">Leer una foto<input type="file" id="file" accept="image/*"></label>
+</div>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const root=$("app"), view=$("reader"), start=$("start"), stop=$("stop"), photo=$("photo"), file=$("file"), status=$("status");
+  let scanner=null, state="idle", generation=0, lastHeight=0, sent=false, parentDisabled=false;
+  function emit(type,data={}){window.parent.postMessage({isStreamlitMessage:true,type,...data},"*")}
+  function size(){
+    const height=Math.ceil(root.getBoundingClientRect().height)+2;
+    if(height!==lastHeight){lastHeight=height;emit("streamlit:setFrameHeight",{height})}
+  }
+  if(window.ResizeObserver)new ResizeObserver(size).observe(root);
+  window.addEventListener("resize",size);
+  function msg(text,error=false){status.textContent=text;status.classList.toggle("error",error);requestAnimationFrame(size)}
+  function buttons(mode){
+    state=mode; const idle=mode==="idle";
+    start.hidden=!idle;stop.hidden=idle;stop.disabled=mode==="stopping"||mode==="starting"||mode==="photo";
+    start.disabled=parentDisabled;file.disabled=!idle||parentDisabled;
+    photo.classList.toggle("disabled",file.disabled);
+    photo.hidden=!idle;
+    requestAnimationFrame(size);
+  }
+  function releaseTracks(){
+    for(const video of view.querySelectorAll("video")){
+      const stream=video.srcObject;
+      if(stream&&stream.getTracks)stream.getTracks().forEach(track=>track.stop());
+    }
+  }
+  async function release(target){
+    if(!target)return;
+    try{if(target.isScanning)await target.stop()}catch(e){releaseTracks()}
+    try{target.clear()}catch(e){}
+  }
+  async function close(text="Cámara cerrada. Puedes volver a escanear.",error=false){
+    const ticket=++generation, old=scanner;
+    scanner=null;buttons("stopping");releaseTracks();
+    await release(old);
+    if(ticket!==generation)return;
+    view.hidden=true;view.replaceChildren();buttons("idle");msg(text,error);
+  }
+  function readable(err){
+    const detail=String(err||"");
+    if(/NotAllowed|Permission|denied|dismissed|SecurityError/i.test(detail))return "No se autorizó la cámara. Habilita el permiso del navegador o utiliza una foto.";
+    if(/NotFound|DevicesNotFound|Overconstrained/i.test(detail))return "No se encontró una cámara disponible. Prueba con una foto o escribe el código.";
+    if(/NotReadable|TrackStart|in use/i.test(detail))return "La cámara está ocupada. Cierra otras aplicaciones y vuelve a intentar.";
+    return "No se pudo abrir la cámara. Prueba otra vez, usa una foto o escribe el código.";
+  }
+  function makeScanner(){
+    const f=window.Html5QrcodeSupportedFormats;
+    const formats=f?["EAN_13","EAN_8","UPC_A","UPC_E","CODE_128","CODE_39","CODE_93","ITF","QR_CODE","DATA_MATRIX"].map(k=>f[k]).filter(v=>v!==undefined):undefined;
+    return new Html5Qrcode("reader",formats?{formatsToSupport:formats,verbose:false}:{verbose:false});
+  }
+  async function decoded(text,ticket){
+    text=String(text||"").trim();
+    if(!text||ticket!==generation||sent||parentDisabled)return;
+    sent=true;
+    try{navigator.vibrate?.(65)}catch(e){}
+    // Return each individual scan once, even when the same barcode is scanned again.
+    const evento=Date.now().toString(36)+"-"+Math.random().toString(36).slice(2);
+    await close("Código leído: "+text);
+    emit("streamlit:setComponentValue",{value:{codigo:text,evento},dataType:"json"});
+  }
+  async function openCamera(){
+    if(state!=="idle"||parentDisabled)return;
+    if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){
+      msg("La cámara requiere HTTPS y un navegador compatible. Puedes usar una foto o escribir el código.",true);return;
+    }
+    sent=false;const ticket=++generation;
+    view.hidden=false;buttons("starting");msg("Abriendo cámara…");
+    let current=null;
+    try{
+      current=makeScanner();scanner=current;
+      const config={fps:10,qrbox:(w,h)=>({width:Math.max(1,Math.floor(w*.86)),height:Math.max(1,Math.min(Math.floor(h*.55),Math.floor(w*.36)))})};
+      // No negative offsets or fixed iframe height. Let the camera use its actual aspect ratio.
+      await current.start({facingMode:"environment"},config,(text)=>decoded(text,ticket),()=>{});
+      if(ticket!==generation){await release(current);return}
+      const video=view.querySelector("video");
+      if(video){video.setAttribute("playsinline","");video.setAttribute("webkit-playsinline","");video.muted=true;video.addEventListener("loadedmetadata",size,{once:true})}
+      buttons("live");msg("Centra el código de barras, mantén el celular firme y acerca o aleja un poco.");
+      setTimeout(()=>{if(state!=="live")return;try{const frame=window.frameElement;if(frame&&frame.getBoundingClientRect().bottom>window.parent.innerHeight)frame.scrollIntoView({block:"center",behavior:"smooth"})}catch(e){}},220);
+    }catch(err){
+      if(ticket!==generation){await release(current);return}
+      await close(readable(err),true);
+    }
+  }
+  async function scanPhoto(image){
+    if(!image||state!=="idle"||parentDisabled)return;
+    file.value="";sent=false;const ticket=++generation;
+    view.hidden=false;buttons("photo");msg("Leyendo código de la foto…");
+    try{
+      scanner=makeScanner();
+      const result=await scanner.scanFile(image,true);
+      if(ticket===generation)await decoded(result,ticket);
+    }catch(err){if(ticket===generation)await close("No se pudo leer el código de la foto. Intenta con más luz o acércate al código.",true)}
+  }
+  start.addEventListener("click",openCamera);
+  stop.addEventListener("click",()=>close());
+  file.addEventListener("change",()=>scanPhoto(file.files[0]));
+  window.addEventListener("message",e=>{
+    if(e.source!==window.parent||e.data?.type!=="streamlit:render")return;
+    parentDisabled=Boolean(e.data.disabled);
+    if(parentDisabled&&state!=="idle")close();
+    start.disabled=parentDisabled;file.disabled=parentDisabled||state!=="idle";size();
+  });
+  window.addEventListener("pagehide",()=>{generation++;releaseTracks();release(scanner);scanner=null});
+  document.addEventListener("visibilitychange",()=>{if(document.hidden&&state!=="idle")close("Cámara pausada. Toca Abrir cámara para continuar.")});
+  emit("streamlit:componentReady",{apiVersion:1});size();
+})();
+</script>
+</body></html>
+"""
+
+@st.cache_resource(show_spinner=False)
+def _componente_camara():
+    from streamlit.components.v1 import declare_component
+    spec = importlib.util.find_spec("streamlit_qrcode_scanner")
+    if not spec or not spec.origin:
+        raise RuntimeError("Falta la dependencia streamlit-qrcode-scanner.")
+    motor = os.path.join(os.path.dirname(spec.origin), "frontend", "html5-qrcode.min.js")
+    if not os.path.isfile(motor):
+        raise RuntimeError("No se encontró el motor local de códigos de barras.")
+    carpeta = tempfile.mkdtemp(prefix="premium_camera_")
+    with open(os.path.join(carpeta, "index.html"), "w", encoding="utf-8") as archivo:
+        archivo.write(_CAMARA_HTML)
+    shutil.copyfile(motor, os.path.join(carpeta, "html5-qrcode.min.js"))
+    return declare_component("premium_camera_movil", path=carpeta)
+
+
+def camara_movil(key):
+    """Cada foto/lectura entrega un evento único y no guarda cantidades."""
+    try:
+        with st.container(key="camera_"+key):
+            lectura = _componente_camara()(key="pmcam_"+key, default=None)
+    except Exception:
+        st.info("La cámara no está disponible. Puedes escribir el código o usar un lector físico.")
+        return None
+    if not isinstance(lectura, dict):
+        return None
+    evento = lectura.get("evento")
+    estado = "pmcam_evento_"+key
+    if not evento or evento == st.session_state.get(estado):
+        return None
+    st.session_state[estado] = evento
+    codigo = limpiar_codigo(lectura.get("codigo", ""))
+    # Las pantallas anteriores eliminaban lecturas iguales sucesivas por valor,
+    # ahora el evento individual permite volver a escanear el mismo artículo.
+    if key == "precio_barcode_scanner":
+        st.session_state.pop("precio_ultimo_codigo_scan", None)
+    elif key == "premium_barcode_scanner":
+        st.session_state.pop("ultimo_codigo_scan", None)
+    return codigo if codigo else None
+
+
+# Las pantallas originales de precios y conteo por sesión invocan este
+# servicio, conservando sus permisos, historial, modo manual y zonas.
+try:
+    import streamlit_qrcode_scanner as _scanner_original
+    _scanner_original.qrcode_scanner = camara_movil
+except ImportError:
+    pass
+
+
 def pantalla_escaner():
     """Conteo con lector. Se guarda en un archivo aparte; no toca el inventario de la app."""
     titulo_simple("Conteo con lector")
@@ -1138,6 +1400,10 @@ def pantalla_escaner():
         st.session_state.setdefault(prefijo + campo, valor)
     if st.session_state.pop(prefijo + "guardado", False):
         st.success("Conteo guardado.")
+    codigo_camara = camara_movil("lector_"+clave)
+    if codigo_camara:
+        st.session_state[prefijo + "codigo"] = codigo_camara
+        st.success("Código leído. Indica la cantidad y guarda el conteo.")
     with st.form("escaneo", clear_on_submit=False):
         codigo = st.text_input("Código de barras", placeholder="Escribe el código o usa tu lector",
                                key=prefijo + "codigo")
@@ -1836,6 +2102,10 @@ def pantalla_caja():
         st.info("Todavía no hay productos. Carga el catálogo en Ajustes → Importar datos.")
         return
 
+    codigo_camara = camara_movil("cotizaciones")
+    if codigo_camara:
+        st.session_state.consulta = codigo_camara
+        st.session_state.pop("elegido", None)
     with st.form("buscar", clear_on_submit=True):
         texto = st.text_input("Escanea o escribe y pulsa Enter").strip()
         if st.form_submit_button("Buscar", type="primary", use_container_width=True) and texto:
@@ -1898,7 +2168,8 @@ def pantalla_precios_actual():
         st.session_state.precio_producto=coincidencias[0] if len(coincidencias)==1 else None
     if st.session_state.get("precio_producto"):
         aviso_codigo_duplicado(clave_catalogo(st.session_state.precio_producto))
-    pantalla_precios()
+    with st.container(key="pm_precios"):
+        pantalla_precios()
 
 
 def titulo_simple(titulo="", *args, **kwargs):
@@ -2343,12 +2614,13 @@ except Exception as exc:
 if not st.session_state.autenticado:
     # Cada inicio de sesión empieza en Precios.
     st.session_state.pagina = "Precios"
+    st.session_state["_pm_abrir_precios"] = True
     for _k in ("_inicio", "coti", "consulta", "elegido"):
         st.session_state.pop(_k, None)
     # No dejar borradores del escáner al cerrar sesión; los conteos confirmados
     # permanecen intactos en su almacenamiento original.
     for _k in list(st.session_state.keys()):
-        if isinstance(_k, str) and re.fullmatch(r"esc_[0-9a-f]{16}_(codigo|cantidad|vencidas|vence|limpiar|guardado)", _k):
+        if isinstance(_k, str) and (_k.startswith("pmcam_evento_") or re.fullmatch(r"esc_[0-9a-f]{16}_(codigo|cantidad|vencidas|vence|limpiar|guardado)", _k)):
             st.session_state.pop(_k, None)
     try:
         pantalla_login_premium()
@@ -2406,10 +2678,16 @@ if {"Importar datos", "Configuración"} & set(permitidas):
 if "Inicio" in permitidas:
     PAGINAS["Inicio"] = ("Panel", pantalla_panel)
 
+if st.session_state.pop("_pm_abrir_precios", False) and "Precios" in permitidas:
+    st.session_state.pagina = "Precios"
+    st.session_state.pop("precio_producto", None)
+    st.session_state.precio_modo = "scanner"
+
 if permitidas and st.session_state.pagina not in permitidas:
     st.session_state.pagina = permitidas[0]
 
 st.markdown(CSS, unsafe_allow_html=True)
+st.markdown(CSS_MOVIL_FINAL, unsafe_allow_html=True)
 
 # --- menú lateral (en celular se abre con la flecha de arriba) ---
 with st.sidebar:
@@ -2438,12 +2716,15 @@ if not permitidas:
     st.stop()
 
 # --- accesos fijos, solo en celular ---
-movil = [r for r in ("Precios", "Sesión") if r in permitidas]
+movil = [r for r in ("Precios", "Escáner", "Sesión") if r in permitidas]
 if movil:
     with st.container(key="premium_movil_nav"):
         columnas = st.columns(len(movil))
         for columna, ruta in zip(columnas, movil):
-            boton(ruta, columna, "movil")
+            columna.button({"Precios":"Precio","Escáner":"Contar","Sesión":"Sesión"}[ruta],
+                           key=f"movil_{ruta}", use_container_width=True,
+                           type="primary" if st.session_state.pagina == ruta else "secondary",
+                           on_click=ir, args=(ruta,))
 
 # --- pantalla actual ---
 try:
