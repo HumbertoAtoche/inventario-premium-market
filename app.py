@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import unicodedata
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -47,8 +48,8 @@ from inventario.utilidades import mostrar_error_google
 # ruta interna -> (nombre visible, pantalla). El orden es el orden del menú.
 PRINCIPALES = {
     "Inicio": ("Panel", pantalla_inicio),
-    "Precios": ("Precios", pantalla_precios),
-    "Sesión": ("Contar", pantalla_sesion),
+    "Precios": ("Consulta de precios", pantalla_precios),
+    "Sesión": ("Conteo por sesión", pantalla_sesion),
     "Inventario": ("Inventario", pantalla_inventario),
     "Zonas": ("Zonas", pantalla_zonas),
     "Resultados": ("Resultados", pantalla_resultados),
@@ -77,8 +78,12 @@ CSS = """
 .stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #000 !important; font-weight: 600 !important; }
 .stApp [data-testid="stMain"] [data-testid="stButton"] button, .stApp [data-testid="stFormSubmitButton"] button { min-height: 42px; border-radius: 8px !important; border: 1px solid #eaeaea !important; background: #fff !important; box-shadow: none !important; }
 .stApp [data-testid="stMain"] [data-testid="stButton"] button *, .stApp [data-testid="stFormSubmitButton"] button * { color: #171717 !important; }
-.stApp [data-testid="stMain"] [data-testid="stButton"] button[kind="primary"], .stApp [data-testid="stFormSubmitButton"] button { background: #171717 !important; border-color: #171717 !important; }
-.stApp [data-testid="stMain"] [data-testid="stButton"] button[kind="primary"] *, .stApp [data-testid="stFormSubmitButton"] button * { color: #fff !important; }
+.stApp { --rojo: #d32630; --rojo-oscuro: #a91b24; --verde: #2e7d32; --ambar: #8a5a00; }
+.stApp [data-testid="stMain"] button[kind="primary"], .stApp [data-testid="stFormSubmitButton"] button { background: var(--rojo) !important; border-color: var(--rojo) !important; }
+.stApp [data-testid="stMain"] button[kind="primary"]:hover, .stApp [data-testid="stFormSubmitButton"] button:hover { background: var(--rojo-oscuro) !important; }
+.stApp [data-testid="stMain"] button[kind="primary"] *, .stApp [data-testid="stFormSubmitButton"] button * { color: #fff !important; }
+.stApp [data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]) { background: #fff4d6; }
+.stApp [data-testid="stAlertContentWarning"] * { color: var(--ambar) !important; }
 .stApp [data-testid="stForm"], .stApp [data-testid="stMetric"], .stApp [data-testid="stMain"] [data-testid="stExpander"] details { background: #fff; border: 1px solid #eaeaea !important; border-radius: 12px !important; box-shadow: none !important; padding: 16px; }
 .stApp [data-testid="stMain"] input { min-height: 46px; font-size: 17px; }
 .marca { display: flex; align-items: center; gap: 10px; padding-bottom: 12px; margin-bottom: 10px; border-bottom: 1px solid #eaeaea; }
@@ -238,10 +243,6 @@ CSS = """
         overflow-wrap: anywhere;
     }
 }
-.stApp { --rojo: #d32630; --rojo-oscuro: #a91b24; --verde: #2e7d32; }
-.stApp [data-testid="stMain"] button[kind="primary"], .stApp [data-testid="stFormSubmitButton"] button { background: var(--rojo) !important; border-color: var(--rojo) !important; }
-.stApp [data-testid="stMain"] button[kind="primary"]:hover, .stApp [data-testid="stFormSubmitButton"] button:hover { background: var(--rojo-oscuro) !important; }
-.stApp [data-testid="stMain"] button[kind="primary"] *, .stApp [data-testid="stFormSubmitButton"] button * { color: #fff !important; }
 .stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #fdecee !important; box-shadow: inset 3px 0 0 var(--rojo) !important; }
 .stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: var(--rojo-oscuro) !important; }
 .stApp [data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]) { background: #e8f5e9; }
@@ -551,7 +552,7 @@ def guardar_producto(anterior, nuevo, nombre, precio, categoria):
             modificados.pop(clave, None)
         else:
             modificados[clave] = {"antes": antes, "despues": ahora, "hecho": False,
-                                  "fecha": time.strftime("%d/%m/%Y %H:%M"),
+                                  "fecha": ahora().strftime("%d/%m/%Y %H:%M"),
                                   "usuario": str(st.session_state.usuario)}
         escribir_lista(lista)
 
@@ -631,6 +632,10 @@ def pantalla_modificados():
         libro.sheets["productos"]["A1"] = "LISTADO DE PRODUCTOS"
     st.download_button("Descargar estos productos (Excel)", salida.getvalue(), file_name="productos_modificados.xlsx",
                        use_container_width=True)
+    st.download_button("Descargar reporte para archivo (Excel)",
+                       excel_reporte({"Modificados": pd.DataFrame(filas_excel, columns=COLUMNAS)},
+                                     "Reporte de productos modificados"),
+                       file_name="reporte_modificados.xlsx", use_container_width=True)
 
 
 def pdf_etiquetas(etiquetas):
@@ -707,11 +712,11 @@ def pantalla_cambios():
         (costo_antes, venta_antes), (costo, venta) = m["antes"], m["ahora"]
         sugerido, aviso = None, "Revisar"
         if venta <= costo:
-            aviso = "PIERDES O NO GANAS"
+            aviso = "Venta igual o menor al costo"
         elif costo > costo_antes + 0.005 and venta <= venta_antes + 0.005:
-            aviso = "Subió el costo: revisa tu venta"
+            aviso = "Costo mayor: revisar precio de venta"
         elif abs(venta - venta_antes) >= 0.005:
-            aviso = "Cambió la venta: imprime etiqueta"
+            aviso = "Precio de venta actualizado: imprimir etiqueta"
         if costo > costo_antes + 0.005 and costo_antes > 0:
             # Mismo porcentaje de ganancia que antes, redondeado hacia arriba a 10 céntimos.
             objetivo = math.ceil(round(costo * venta_antes / costo_antes * 10, 4)) / 10
@@ -767,7 +772,7 @@ def pantalla_etiquetas():
     lista = leer_lista()
     productos = lista["productos"]
     if not productos:
-        st.info("Primero sube el listado de productos en «Cotizar con lista».")
+        st.info("Primero sube el listado de productos en «Cotizaciones».")
         return
     st.session_state.etq = [c for c in st.session_state.get("etq", []) if c in productos]
     con_barras = st.checkbox("Incluir código de barras", value=True, key="etq_barras")
@@ -780,7 +785,7 @@ def pantalla_etiquetas():
                                    file_name="todas_las_etiquetas.pdf", mime="application/pdf",
                                    use_container_width=True)
             except ImportError:
-                st.error("Falta instalar reportlab: agrégalo a requirements.txt.")
+                st.error("No se pudo generar el PDF. Contacte al administrador.")
     pendientes = [m["despues"]["codigo"] for m in lista.get("modificados", {}).values() if not m["hecho"]]
     pendientes = [c for c in pendientes if c in productos]
     st.button(f"Agregar los modificados ({len(pendientes)})", on_click=agregar_etiquetas,
@@ -823,7 +828,7 @@ def pantalla_etiquetas():
     try:
         pdf = pdf_etiquetas(etiquetas)
     except ImportError:
-        st.error("Falta instalar reportlab: agrégalo a requirements.txt.")
+        st.error("No se pudo generar el PDF. Contacte al administrador.")
         return
     st.download_button(f"Descargar {len(etiquetas)} etiquetas (PDF)", pdf, file_name="etiquetas.pdf",
                        mime="application/pdf", type="primary", use_container_width=True)
@@ -868,7 +873,7 @@ def registrar_conteo(ruta):
 def reiniciar_inventario():
     with _cerrojo():
         for ruta in archivos_conteo(leer_lista()):
-            os.replace(ruta, f"{ruta}.{time.strftime('%Y%m%d%H%M%S')}.bak")
+            os.replace(ruta, f"{ruta}.{ahora().strftime('%Y%m%d%H%M%S')}.bak")
     st.session_state.confirmar_cierre = False
 
 
@@ -889,7 +894,7 @@ def pantalla_cierre():
             entradas += json.load(f)["hist"]
     conteo = resumir(entradas, lista)
     if not conteo:
-        st.info("Todavía no hay productos contados en «Escanear».")
+        st.info("Todavía no hay productos contados en «Conteo con lector».")
         return
     st.caption(f"Stock comparado con el listado subido el {lista['fecha']}. "
                "Incluye los conteos de todos los usuarios.")
@@ -940,7 +945,7 @@ def pantalla_cierre():
 
     tabla = pd.DataFrame(detalle)
     if tabla.empty:
-        st.warning("Los códigos contados no están en la lista. Regístralos en «Escanear».")
+        st.warning("Los códigos contados no están en la lista. Regístralos en «Conteo con lector».")
         return
     faltante, sobrante = tabla["Monto faltante"].sum(), tabla["Monto sobrante"].sum()
     desfase = max(faltante - sobrante, 0) if compensar else faltante
@@ -962,7 +967,8 @@ def pantalla_cierre():
                             "Descuento": round(desfase / len(trabajadores), 2) if trabajadores else []})
     if trabajadores:
         st.dataframe(reparto, hide_index=True, use_container_width=True)
-    st.download_button("Descargar reporte de desfase (Excel)", excel({"Detalle": tabla, "Descuento": reparto}),
+    st.download_button("Descargar reporte de desfase (Excel)", excel_reporte({"Detalle": tabla, "Descuento": reparto.assign(Firma="")},
+                                     "Reporte de desfase de inventario", firmas=True),
                        file_name="desfase.xlsx", use_container_width=True)
     st.download_button("Descargar plantilla para el sistema (Excel)",
                        excel({"Campos": pd.DataFrame(plantilla, columns=PLANTILLA)}),
@@ -988,7 +994,7 @@ def validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy):
 
 def pantalla_escaner():
     """Conteo con lector. Se guarda en un archivo aparte; no toca el inventario de la app."""
-    titulo_simple("Escanear productos")
+    titulo_simple("Conteo con lector")
     clave = hashlib.sha1(f"{empresa_id()}|{st.session_state.usuario}".encode()).hexdigest()[:16]
     ruta = os.path.join(BASE_DIR, f"escaner_{clave}.json")
 
@@ -1037,7 +1043,7 @@ def pantalla_escaner():
                               key=prefijo + "vence")
         enviado = st.form_submit_button("Agregar", type="primary", use_container_width=True)
     if enviado:
-        entrada, error = validar_lectura_escaner(codigo, cantidad, vencidas, vence, datetime.date.today())
+        entrada, error = validar_lectura_escaner(codigo, cantidad, vencidas, vence, hoy())
         if error:
             st.error(error)
         else:
@@ -1189,7 +1195,7 @@ def registrar_precios(lista, productos, extras):
             cambios.pop(clave, None)
             continue
         cambios[clave] = {"codigo": codigo, "nombre": productos[codigo][0], "antes": list(antes),
-                          "ahora": list(ahora), "fecha": time.strftime("%d/%m/%Y"), "hecho": False}
+                          "ahora": list(ahora), "fecha": ahora().strftime("%d/%m/%Y"), "hecho": False}
 
 
 def aplicar_lista(productos, extras=None):
@@ -1197,7 +1203,7 @@ def aplicar_lista(productos, extras=None):
     with _cerrojo():
         lista = leer_lista()
         registrar_precios(lista, productos, extras or {})
-        lista.update(fecha=time.strftime("%d/%m/%Y"), productos=productos, extras=extras or {})
+        lista.update(fecha=ahora().strftime("%d/%m/%Y"), productos=productos, extras=extras or {})
         for clave, m in lista.get("modificados", {}).items():
             if m["hecho"]:
                 continue
@@ -1231,7 +1237,7 @@ def cargar_lista(abierto):
         try:
             tabla = leer_tabla(archivo)
         except Exception:
-            st.error("No pude leer el archivo. Revisa que sea un Excel o CSV válido.")
+            st.error("No se pudo leer el archivo. Verifique que sea un Excel o CSV válido.")
             return
         sistema = leer_sistema(tabla)
         if sistema:
@@ -1277,7 +1283,7 @@ def quitar(codigo):
 
 
 def pantalla_caja():
-    titulo_simple("Cotizar con lista")
+    titulo_simple("Cotizaciones")
     lista = leer_lista()
     productos = lista["productos"]
     puede_cargar = bool({"Importar datos", "Configuración"} & set(permitidas))
@@ -1351,6 +1357,110 @@ for _pantalla in (pantalla_inicio, pantalla_precios, pantalla_sesion, pantalla_i
     _modulo = sys.modules.get(_pantalla.__module__)
     if _modulo is not None and hasattr(_modulo, "header"):
         _modulo.header = titulo_simple
+
+
+def ahora():
+    """Fecha y hora de Perú, sin depender del reloj del servidor."""
+    return datetime.datetime.now(ZoneInfo("America/Lima"))
+
+
+def hoy():
+    return ahora().date()
+
+
+def nombre_usuario():
+    u = st.session_state.usuario
+    return str((u.get("nombre") or u.get("usuario") or "") if isinstance(u, dict) else u)
+
+
+def excel_reporte(hojas, titulo, firmas=False):
+    """Excel con logo, empresa, fecha y usuario. No se usa para importar."""
+    from openpyxl.drawing.image import Image
+    from openpyxl.styles import Alignment, Font, PatternFill
+    salida = io.BytesIO()
+    with pd.ExcelWriter(salida, engine="openpyxl") as libro:
+        for nombre, tabla in hojas.items():
+            tabla.to_excel(libro, sheet_name=nombre, index=False, startrow=5)
+            h = libro.sheets[nombre]
+            for col in range(1, len(tabla.columns) + 1):
+                celda = h.cell(6, col)
+                celda.font = Font(bold=True, color="FFFFFF")
+                celda.fill = PatternFill("solid", fgColor="A91B24")
+                celda.alignment = Alignment(wrap_text=True, vertical="center")
+                h.column_dimensions[celda.column_letter].width = 18
+            h.column_dimensions["B"].width = 36
+            h["B1"], h["B2"] = str(_est.nombre), titulo
+            h["B3"] = f"Emitido: {ahora():%d/%m/%Y %H:%M}"
+            h["B4"] = f"Usuario: {nombre_usuario()}"
+            h["B1"].font = Font(bold=True, size=14)
+            ruta = os.path.join(BASE_DIR, _est.logo_ruta) if _est.logo_ruta else ""
+            if os.path.isfile(ruta):
+                try:
+                    logo = Image(ruta)
+                    escala = min(120 / logo.width, 70 / logo.height)
+                    logo.width, logo.height = logo.width * escala, logo.height * escala
+                    h.add_image(logo, "A1")
+                except Exception:
+                    pass  # un logo en formato no admitido no impide la descarga
+            h.page_setup.orientation = "landscape"
+            h.sheet_properties.pageSetUpPr.fitToPage = True
+            h.page_setup.fitToHeight = 0
+            if firmas:
+                fila = h.max_row + 4
+                for col, rotulo in ((1, "Elaborado por"), (2, "Aprobado por")):
+                    h.cell(fila, col, "______________________")
+                    h.cell(fila + 1, col, rotulo)
+    return salida.getvalue()
+
+
+def pantalla_panel():
+    """Resumen de pendientes, seguido del panel original."""
+    titulo_simple("Pendientes de hoy")
+    lista = leer_lista()
+    productos = lista["productos"]
+    entradas = []
+    for ruta in archivos_conteo(lista):
+        with open(ruta, encoding="utf-8") as f:
+            entradas += json.load(f)["hist"]
+    conteo = resumir(entradas, lista)
+    limite = hoy() + datetime.timedelta(days=30)
+    vencen = []
+    for k, (nombre, _) in productos.items():
+        buenos, _, fecha = conteo.get(k, [0, 0, ""])
+        try:
+            if fecha:
+                dia = datetime.date.fromisoformat(fecha)
+            elif k in conteo and not buenos:
+                continue  # todo lo contado ya se retiró por vencido
+            else:
+                texto = lista.get("extras", {}).get(k, {}).get("fila", {}).get("VENCIMIENTO", "")
+                dia = datetime.datetime.strptime(texto, "%d-%m-%Y").date()
+        except ValueError:
+            continue
+        if dia <= limite:
+            vencen.append((dia, nombre, k))
+    contados = sum(k in productos for k in conteo)
+    tarjetas = [("Vencidos o por vencer (30 días)", len(vencen), "Escáner", "Ir al conteo"),
+                ("Sin pasar a facturación", sum(not m["hecho"] for m in lista.get("modificados", {}).values()),
+                 "Modificados", "Ver modificados"),
+                ("Productos contados", f"{contados} de {len(productos)}", "Escáner", "Continuar conteo")]
+    if "Cambios" in permitidas:
+        tarjetas.insert(0, ("Cambios de precio pendientes",
+                            sum(not m["hecho"] for m in lista.get("precios", {}).values()),
+                            "Cambios", "Revisar precios"))
+    for i, (columna, (rotulo, valor, ruta, accion)) in enumerate(zip(st.columns(len(tarjetas)), tarjetas)):
+        columna.metric(rotulo, valor)
+        if ruta in permitidas:
+            columna.button(accion, key=f"panel_{i}", on_click=ir, args=(ruta,), use_container_width=True)
+    if productos:
+        st.progress(contados / len(productos), text="Avance del inventario con lector")
+    if vencen:
+        with st.expander("Detalle de vencimientos"):
+            st.dataframe(pd.DataFrame([(f"{d:%d/%m/%Y}", n, k) for d, n, k in sorted(vencen)],
+                                      columns=["Vence", "Producto", "Código"]),
+                         hide_index=True, use_container_width=True)
+    st.divider()
+    pantalla_inicio()
 
 
 def cabecera():
@@ -1471,14 +1581,14 @@ except Exception as exc:
 
 # El escáner usa el mismo permiso que el conteo.
 if "Sesión" in permitidas:
-    PAGINAS["Escáner"] = ("Escanear", pantalla_escaner)
+    PAGINAS["Escáner"] = ("Conteo con lector", pantalla_escaner)
     permitidas.append("Escáner")
     PAGINAS["Modificados"] = ("Modificados", pantalla_modificados)
     permitidas.append("Modificados")
 
 # El cotizador usa el mismo permiso que Precios.
 if "Precios" in permitidas:
-    PAGINAS["Caja"] = ("Cotizar con lista", pantalla_caja)
+    PAGINAS["Caja"] = ("Cotizaciones", pantalla_caja)
     permitidas.append("Caja")
     PAGINAS["Etiquetas"] = ("Etiquetas", pantalla_etiquetas)
     permitidas.append("Etiquetas")
@@ -1489,6 +1599,9 @@ if {"Importar datos", "Configuración"} & set(permitidas):
     permitidas.append("Cambios")
     PAGINAS["Cierre"] = ("Cierre de inventario", pantalla_cierre)
     permitidas.append("Cierre")
+
+if "Inicio" in permitidas:
+    PAGINAS["Inicio"] = ("Panel", pantalla_panel)
 
 if permitidas and st.session_state.pagina not in permitidas:
     st.session_state.pagina = permitidas[0]
