@@ -14,7 +14,7 @@ HEADERS_CONTEO = [
     "IdSesion", "FechaHora", "Usuario", "NombreUsuario", "CodigoBarras",
     "CodigoProducto", "Producto", "Categoria", "Sucursal", "StockSistema",
     "StockFisico", "Diferencia", "CostoUnitario", "ValorFaltante", "ValorSobrante",
-    "CostoDiferencia", "TipoDiferencia", "MetodoConteo", "Observacion", "Vencidos", "FechaVencimiento",
+    "CostoDiferencia", "TipoDiferencia", "MetodoConteo", "Observacion",
 ]
 HEADERS_SESIONES = ["IdSesion", "FechaInicio", "FechaFin", "NombreSesion", "UsuarioCreador", "Estado", "Sucursal", "Observacion"]
 HEADERS_RESUMEN = [
@@ -30,7 +30,7 @@ HEADERS_ZONAS = ["IdSesion", "Zona", "Responsable", "Estado", "FechaInicio", "Fe
 HEADERS_CONTEOS_ZONA = [
     "IdSesion", "FechaHora", "Usuario", "NombreUsuario", "Zona", "CodigoBarras", "CodigoProducto", "Producto",
     "Categoria", "Sucursal", "StockSistema", "StockFisico", "CostoUnitario", "MetodoConteo", "Observacion",
-    "TipoRegistro", "IdRegistro", "Vencidos", "FechaVencimiento",
+    "TipoRegistro", "IdRegistro",
 ]
 HEADERS_UNIVERSO = ["IdSesion"] + HEADERS_INVENTARIO
 HEADERS_NO_LOCALIZADOS = ["IdSesion", "FechaHora", "Usuario", "CodigoBarras", "CodigoProducto", "Producto", "Sucursal", "Motivo"]
@@ -63,13 +63,9 @@ HEADERS_AJUSTES = [
     "FechaResolucion", "Comentario",
 ]
 
-HEADERS_CAMBIOS_CATALOGO = ["IdCambio", "FechaHora", "Usuario", "Sucursal", "CodigoBarras", "CodigoProducto",
-                            "Producto", "Antes", "Despues", "Tipo", "Revisado", "RevisadoPor", "FechaRevision"]
-
 # clave interna -> (nombre de la hoja/tabla, columnas)
 TABLAS = {
     "inventario": ("Inventario", HEADERS_INVENTARIO),
-    "cambios_catalogo": ("CambiosCatalogo", HEADERS_CAMBIOS_CATALOGO),
     "conteos": ("ConteoInventario", HEADERS_CONTEO),
     "sesiones": ("SesionesInventario", HEADERS_SESIONES),
     "resumen": ("ResumenInventario", HEADERS_RESUMEN),

@@ -85,7 +85,7 @@ def pantalla_login():
                         registro = autenticar(usuario, password)
                         if registro:
                             guarda.limpiar(clave)
-                            st.session_state.update(autenticado=True, usuario=registro, pagina="Precios", codigo_pendiente="", producto_pendiente=None,
+                            st.session_state.update(autenticado=True, usuario=registro, pagina="Inicio", codigo_pendiente="", producto_pendiente=None,
                                                     modo_inventario="scanner", login_timestamp=time.time(), ultima_actividad=time.time())
                             st.session_state.pop("login_ult_intento", None)
                             st.session_state.pop("login_ult_msg", None)

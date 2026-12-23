@@ -1,13 +1,10 @@
 """Servicios de datos: lecturas con caché (por empresa) y escrituras de la operación diaria."""
 import math
-import unicodedata
-from functools import wraps
-from datetime import date
 import pandas as pd
 import re
 import streamlit as st
 from inventario.constantes import HOJA_CONFIG_CONTEO, HOJA_CONTEOS_ZONA, HOJA_NO_LOCALIZADOS, HOJA_RECONTEOS, HOJA_UNIVERSO, HOJA_ZONAS
-from inventario.contexto import backend, cache_empresa, cfg, hoja_control, obtener_hoja, servicio_config, tabla
+from inventario.contexto import cache_empresa, cfg, hoja_control, obtener_hoja, servicio_config, tabla
 from inventario.nucleo import errores, permisos, seguridad, tiempo
 from inventario.nucleo.esquemas import HEADERS_AUDITORIA, HEADERS_CONFIG_CONTEO, HEADERS_CONTEO, HEADERS_CONTEOS_ZONA, HEADERS_INVENTARIO, HEADERS_NO_LOCALIZADOS, HEADERS_RECONTEOS, HEADERS_RESUMEN, HEADERS_SESIONES, HEADERS_UNIVERSO, HEADERS_USUARIOS, HEADERS_ZONAS, VENTAS_COLUMNAS
 from inventario.nucleo.seguridad import hash_password, verificar_password
@@ -29,12 +26,8 @@ def registrar_auditoria(accion, detalle="", id_sesion=""):
 def actualizar_datos():
     """Refresco controlado: solo se ejecuta por acción explícita del usuario."""
     for cargador in (cargar_inventario, cargar_usuarios, cargar_conteos, cargar_sesiones, cargar_resumenes,
-                     cargar_auditoria, cargar_universo, cargar_no_localizados, cargar_ventas, cargar_zonas, cargar_conteos_zona, cargar_control_reconteos):
+                     cargar_auditoria, cargar_universo, cargar_no_localizados, cargar_ventas):
         cargador.clear()
-    for clave in ("inventario","conteos","sesiones","resumen","universo","no_localizados","conteos_zona","zonas","reconteos"):
-        t = tabla(clave)
-        if hasattr(t,"_invalidar"):
-            t._invalidar()
     servicio_config().invalidar()
 
 
@@ -76,8 +69,6 @@ def cargar_conteos():
         df[col] = df[col].fillna("").astype(str).str.strip()
     for col in ["StockSistema", "StockFisico", "Diferencia", "CostoUnitario", "ValorFaltante", "ValorSobrante", "CostoDiferencia"]:
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
-    df["Vencidos"] = pd.to_numeric(df["Vencidos"], errors="coerce").fillna(0)
-    df["FechaVencimiento"] = df["FechaVencimiento"].fillna("").astype(str)
     zonas = consolidar_conteos_zona()
     if not zonas.empty:
         if not df.empty:
@@ -134,7 +125,7 @@ def conteos_vigentes(df):
     if df is None or df.empty:
         return df if df is not None else pd.DataFrame(columns=HEADERS_CONTEO)
     d = df.copy()
-    d["_clave"] = d["IdSesion"].astype(str) + "|" + clave_producto(d)
+    d["_clave"] = d["IdSesion"].astype(str) + "|" + _claves_df(d)
     d = d.sort_values("FechaHora", kind="stable").drop_duplicates("_clave", keep="last")
     return d.drop(columns="_clave").sort_index()
 
@@ -157,9 +148,6 @@ def clave_producto(df):
 def universo_sesion(id_sesion, sucursal=""):
     universo = cargar_universo()
     subset = universo[universo["IdSesion"].astype(str) == str(id_sesion)]
-    subset = permisos.filtrar_sucursales(subset, st.session_state.get("usuario"))
-    if sucursal:
-        subset = inventario_de_sucursal(subset, sucursal)
     if not subset.empty:
         d = subset[HEADERS_INVENTARIO].copy()
         for col in ["StockSistema", "CostoUnitario", "PrecioVenta"]:
@@ -209,7 +197,6 @@ def metricas_cobertura(id_sesion, sucursal=""):
 
 
 def registrar_no_localizado(sesion, producto, motivo):
-    sesion, producto = validar_sesion_producto(sesion, st.session_state.usuario, producto)
     if not motivo.strip():
         raise ValueError("Indica dónde se buscó o por qué no se pudo localizar el producto.")
     if ultimo_conteo_producto(sesion["IdSesion"], producto) is not None:
@@ -273,7 +260,7 @@ def configurar_conteo_ciego(nombre_usuario, activo, administrador):
 
 def _clave_registro(p):
     return (str(p.get("Sucursal", "")).strip().casefold(),
-            (limpiar_codigo(p.get("CodigoBarras", "")) or limpiar_codigo(p.get("CodigoProducto", "")) or str(p.get("Producto", "")).strip()).casefold())
+            limpiar_codigo(p.get("CodigoBarras", "")) or limpiar_codigo(p.get("CodigoProducto", "")) or str(p.get("Producto", "")).strip())
 
 
 def solicitudes_producto(id_sesion, producto):
@@ -342,9 +329,8 @@ def cargar_zonas():
 @cache_empresa(ttl=15)
 def cargar_conteos_zona():
     df = normalizar_df(pd.DataFrame(hoja_control(HOJA_CONTEOS_ZONA, HEADERS_CONTEOS_ZONA).get_all_records()), HEADERS_CONTEOS_ZONA)
-    for c in ("StockSistema", "StockFisico", "CostoUnitario", "Vencidos"):
+    for c in ("StockSistema", "StockFisico", "CostoUnitario"):
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
-    df["FechaVencimiento"] = df["FechaVencimiento"].fillna("").astype(str)
     return df
 
 
@@ -375,76 +361,7 @@ def ultimo_conteo_zona(id_sesion, zona, producto):
     return d.iloc[-1].to_dict() if not d.empty else None
 
 
-def operacion_inventario(fn):
-    """Serializa escrituras de la misma empresa dentro del proceso Streamlit."""
-    @wraps(fn)
-    def run(*args, **kwargs):
-        with backend()._cerrojo:
-            return fn(*args, **kwargs)
-    return run
-
-
-def refrescar_tabla(clave, cargador):
-    t = tabla(clave)
-    if hasattr(t, "_invalidar"):
-        t._invalidar()
-    cargador.clear()
-
-
-def validar_sesion_producto(sesion, usuario, producto):
-    if not permisos.tiene(usuario, "contar"):
-        raise ValueError("No tienes permiso para contar.")
-    refrescar_tabla("sesiones", cargar_sesiones)
-    d = cargar_sesiones()
-    d = d[(d["IdSesion"].astype(str) == str(sesion.get("IdSesion"))) & (d["Estado"].str.upper() == "ABIERTA")]
-    if len(d) != 1:
-        raise ValueError("La sesión no está abierta o no tienes acceso.")
-    real = d.iloc[0].to_dict()
-    inv = universo_sesion(real["IdSesion"], real["Sucursal"])
-    match = inv[clave_producto(inv) == "|".join(_clave_registro(producto))]
-    if len(match) != 1:
-        raise ValueError("El producto no pertenece al catálogo congelado de esta sesión y sucursal.")
-    return real, match.iloc[0].to_dict()
-
-
-def version_conteo(previo):
-    if previo is None:
-        return ""
-    return (str(previo.get("FechaHora", "")), str(previo.get("Usuario", "")),
-            float(previo.get("StockFisico", 0)), limpiar_numero(previo.get("Vencidos", 0)),
-            str(previo.get("FechaVencimiento", "")), str(previo.get("Observacion", "")))
-
-
-def cantidades_conteo(cantidad, vencidos, vence, previo=None, modo="reemplazar", esperado=None):
-    cantidad, vencidos = float(cantidad), float(vencidos)
-    if not (math.isfinite(cantidad) and math.isfinite(vencidos) and 0 <= vencidos <= cantidad):
-        raise ValueError("Las vencidas deben estar entre cero y la cantidad total.")
-    if modo not in ("sumar", "reemplazar"):
-        raise ValueError("Modo de conteo no válido.")
-    if esperado is not None and version_conteo(previo) != esperado:
-        raise ValueError("El conteo cambió. Vuelve a abrir el producto y confirma la cantidad actual.")
-    fecha = str(vence or "")[:10]
-    if fecha:
-        fecha = date.fromisoformat(fecha).isoformat()
-        if fecha < tiempo.hoy_str() and cantidad > vencidos:
-            raise ValueError("La fecha ya pasó; registra esas unidades como vencidas.")
-    if cantidad == vencidos:
-        fecha = ""
-    if modo == "sumar":
-        if previo is None:
-            raise ValueError("No existe una cantidad previa a la que sumar.")
-        cantidad += limpiar_numero(previo.get("StockFisico", 0))
-        vencidos += limpiar_numero(previo.get("Vencidos", 0))
-        fecha = min((v for v in (fecha, str(previo.get("FechaVencimiento", ""))) if v), default="")
-    return cantidad, vencidos, fecha
-
-
-@operacion_inventario
-def guardar_conteo_zona(sesion, usuario, producto, fisico, metodo, observacion, reconteo, vencidos=0, vence=None, modo="reemplazar", esperado=None):
-    sesion, producto = validar_sesion_producto(sesion, usuario, producto)
-    refrescar_tabla("zonas", cargar_zonas)
-    refrescar_tabla("conteos_zona", cargar_conteos_zona)
-    refrescar_tabla("conteos", cargar_conteos)
+def guardar_conteo_zona(sesion, usuario, producto, fisico, metodo, observacion, reconteo):
     zona = zona_usuario(sesion, usuario)
     if zona is None:
         raise ValueError("Selecciona una zona asignada y abierta antes de guardar.")
@@ -464,13 +381,12 @@ def guardar_conteo_zona(sesion, usuario, producto, fisico, metodo, observacion, 
         raise ValueError("No existe conteo previo en esta zona.")
     if reconteo and not observacion.strip():
         raise ValueError("Indica el motivo del reconteo.")
-    fisico, vencidos, vence = cantidades_conteo(fisico, vencidos, vence, previo, modo, esperado)
     from uuid import uuid4
-    fila = [sesion["IdSesion"], tiempo.ahora().isoformat(sep=" ", timespec="microseconds"), usuario["Usuario"], usuario["NombreCompleto"], zona["Zona"], limpiar_codigo(producto.get("CodigoBarras", "")), limpiar_codigo(producto.get("CodigoProducto", "")), producto.get("Producto", ""), producto.get("Categoria", ""), producto.get("Sucursal", ""), limpiar_numero(producto.get("StockSistema", 0)), float(fisico), limpiar_numero(producto.get("CostoUnitario", 0)), metodo, observacion.strip(), "RECONTEO" if reconteo else "CONTEO", str(uuid4()), vencidos, vence]
+    fila = [sesion["IdSesion"], ahora(), usuario["Usuario"], usuario["NombreCompleto"], zona["Zona"], limpiar_codigo(producto.get("CodigoBarras", "")), limpiar_codigo(producto.get("CodigoProducto", "")), producto.get("Producto", ""), producto.get("Categoria", ""), producto.get("Sucursal", ""), limpiar_numero(producto.get("StockSistema", 0)), float(fisico), limpiar_numero(producto.get("CostoUnitario", 0)), metodo, observacion.strip(), "RECONTEO" if reconteo else "CONTEO", str(uuid4())]
     hoja_control(HOJA_CONTEOS_ZONA, HEADERS_CONTEOS_ZONA).append_row(fila, value_input_option="RAW")
     cargar_conteos_zona.clear()
     cargar_conteos.clear()
-    registrar_auditoria("RECONTEO_ZONA" if reconteo else "CONTEO_ZONA", f"{zona['Zona']} · {producto.get('Producto','')} · {fisico} unidades ({vencidos} vencidas) · {modo} · {observacion}", sesion["IdSesion"])
+    registrar_auditoria("RECONTEO_ZONA" if reconteo else "CONTEO_ZONA", f"{zona['Zona']} · {producto.get('Producto','')} · {fisico} unidades · {observacion}", sesion["IdSesion"])
     return True
 
 
@@ -489,7 +405,7 @@ def consolidar_conteos_zona():
         sistema = float(p["StockSistema"])
         costo = float(p["CostoUnitario"])
         dif = fisico - sistema
-        filas.append(dict(IdSesion=p["IdSesion"], FechaHora=p["FechaHora"], Usuario=p["Usuario"], NombreUsuario=" / ".join(sorted(set(g["NombreUsuario"].astype(str)))), CodigoBarras=p["CodigoBarras"], CodigoProducto=p["CodigoProducto"], Producto=p["Producto"], Categoria=p["Categoria"], Sucursal=p["Sucursal"], StockSistema=sistema, StockFisico=fisico, Diferencia=dif, CostoUnitario=costo, ValorFaltante=max(-dif,0)*costo, ValorSobrante=max(dif,0)*costo, CostoDiferencia=dif*costo, TipoDiferencia="FALTANTE" if dif<0 else "SOBRANTE" if dif>0 else "OK", MetodoConteo="Por zonas", Observacion=" | ".join(f"{r.Zona}: {r.StockFisico:g}" for r in g.itertuples()), Vencidos=float(g["Vencidos"].sum()), FechaVencimiento=min((str(v) for v in g["FechaVencimiento"] if str(v).strip()), default="")))
+        filas.append(dict(IdSesion=p["IdSesion"], FechaHora=p["FechaHora"], Usuario=p["Usuario"], NombreUsuario=" / ".join(sorted(set(g["NombreUsuario"].astype(str)))), CodigoBarras=p["CodigoBarras"], CodigoProducto=p["CodigoProducto"], Producto=p["Producto"], Categoria=p["Categoria"], Sucursal=p["Sucursal"], StockSistema=sistema, StockFisico=fisico, Diferencia=dif, CostoUnitario=costo, ValorFaltante=max(-dif,0)*costo, ValorSobrante=max(dif,0)*costo, CostoDiferencia=dif*costo, TipoDiferencia="FALTANTE" if dif<0 else "SOBRANTE" if dif>0 else "OK", MetodoConteo="Por zonas", Observacion=" | ".join(f"{r.Zona}: {r.StockFisico:g}" for r in g.itertuples())))
     return normalizar_df(pd.DataFrame(filas), HEADERS_CONTEO)
 
 
@@ -540,7 +456,7 @@ def ultimo_conteo_producto(id_sesion, producto):
         or limpiar_codigo(producto.get("CodigoProducto", ""))
         or str(producto.get("Producto", "")).strip()
     )
-    coincide = vig[clave_producto(vig) == (str(producto.get("Sucursal","")).strip().casefold() + "|" + clave.casefold())]
+    coincide = vig[_claves_df(vig) == clave]
     return coincide.iloc[-1].to_dict() if not coincide.empty else None
 
 
@@ -585,39 +501,31 @@ def autenticar(usuario, password):
     return None
 
 
-def normalizar_busqueda(texto):
-    return "".join(c for c in unicodedata.normalize("NFD", str(texto).casefold()) if not unicodedata.combining(c))
-
-
-def coincidencias_codigo(codigo, df):
-    codigo = limpiar_codigo(codigo).casefold()
-    if not codigo or df.empty:
-        return df.iloc[0:0]
-    return df[(df["CodigoBarras"].map(limpiar_codigo).str.casefold() == codigo) |
-              (df["CodigoProducto"].map(limpiar_codigo).str.casefold() == codigo)]
-
-
 def buscar_por_codigo(codigo, df=None):
-    df = cargar_inventario() if df is None else df
-    match = coincidencias_codigo(codigo, df)
-    return match.iloc[0].to_dict() if len(match) == 1 else None
+    if df is None:
+        df = cargar_inventario()
+    codigo = limpiar_codigo(codigo)
+    if not codigo or df.empty:
+        return None
+    for col in ["CodigoBarras", "CodigoProducto"]:
+        mask = df[col].map(limpiar_codigo) == codigo
+        if mask.any():
+            return df.loc[mask].iloc[0].to_dict()
+    return None
 
 
 def buscar_productos(texto, df=None):
-    df = cargar_inventario() if df is None else df
+    if df is None:
+        df = cargar_inventario()
     if df.empty:
         return df
-    palabras = normalizar_busqueda(texto).split()
-    if not palabras:
+    texto = str(texto).strip()
+    if not texto:
         return df.head(50).copy()
-    exactas = coincidencias_codigo(texto, df)
-    if not exactas.empty:
-        return exactas.copy()
-    campos = ["CodigoBarras", "CodigoProducto", "Producto", "Descripcion", "Categoria", "Marca"]
-    contenido = df[campos].fillna("").astype(str).agg(" ".join, axis=1).map(normalizar_busqueda)
-    mask = pd.Series(True, index=df.index)
-    for palabra in palabras:
-        mask &= contenido.str.contains(palabra, regex=False)
+    patron = re.escape(texto)
+    mask = pd.Series(False, index=df.index)
+    for col in ["CodigoBarras", "CodigoProducto", "Producto", "Descripcion", "Categoria", "Marca"]:
+        mask = mask | df[col].astype(str).str.contains(patron, case=False, na=False, regex=True)
     return df.loc[mask].head(100).copy()
 
 
@@ -630,11 +538,6 @@ def obtener_sesion_abierta(usuario=None):
         propias = abiertas[abiertas["UsuarioCreador"].astype(str).str.lower() == str(usuario).lower()]
         if not propias.empty:
             return propias.iloc[-1].to_dict()
-    elegida = st.session_state.get("inventario_sesion_activa")
-    if elegida:
-        match = abiertas[abiertas["IdSesion"].astype(str) == str(elegida)]
-        if not match.empty:
-            return match.iloc[-1].to_dict()
     if not abiertas.empty:
         return abiertas.iloc[-1].to_dict()
     return None
@@ -648,11 +551,9 @@ def producto_ya_contado(id_sesion, codigo):
     return bool(((df["IdSesion"] == str(id_sesion)) & ((df["CodigoBarras"].map(limpiar_codigo) == codigo) if codigo else (df["CodigoBarras"].map(limpiar_codigo) == "__NO_COINCIDE__"))).any())
 
 
-@operacion_inventario
-def guardar_conteo(sesion, usuario, producto, stock_fisico, metodo="Escáner", observacion="", es_reconteo=False, vencidos=0, vence=None, modo="reemplazar", esperado=None):
-    sesion, producto = validar_sesion_producto(sesion, usuario, producto)
-    refrescar_tabla("conteos", cargar_conteos)
-    refrescar_tabla("conteos_zona", cargar_conteos_zona)
+def guardar_conteo(sesion, usuario, producto, stock_fisico, metodo="Escáner", observacion="", es_reconteo=False):
+    # Comprobación contra datos actualizados: evita guardar accidentalmente un segundo primer conteo.
+    cargar_conteos.clear()
     anterior = ultimo_conteo_producto(sesion["IdSesion"], producto)
     if ultimo_conteo_zona(sesion["IdSesion"], st.session_state.get("zona_activa", ""), producto) is not None or (not cargar_conteos_zona().empty and any((r["IdSesion"] == sesion["IdSesion"] and _clave_registro(r) == _clave_registro(producto)) for _, r in cargar_conteos_zona().iterrows())):
         raise ValueError("Este producto tiene conteos por zonas. Selecciona su zona para modificar la cantidad.")
@@ -664,7 +565,7 @@ def guardar_conteo(sesion, usuario, producto, stock_fisico, metodo="Escáner", o
         raise ValueError("Debes indicar el motivo de corrección para guardar el reconteo.")
     stock_sistema = limpiar_numero(producto.get("StockSistema", 0))
     costo = limpiar_numero(producto.get("CostoUnitario", 0))
-    stock_fisico, vencidos, vence = cantidades_conteo(stock_fisico, vencidos, vence, anterior, modo, esperado)
+    stock_fisico = limpiar_numero(stock_fisico)
     diferencia = stock_fisico - stock_sistema
 
     valor_faltante = abs(diferencia) * costo if diferencia < 0 else 0
@@ -680,17 +581,17 @@ def guardar_conteo(sesion, usuario, producto, stock_fisico, metodo="Escáner", o
 
     obs = observacion.strip()
     if es_reconteo:
-        obs = (f"[RECONTEO:{modo.upper()}] " + obs).strip()
+        obs = ("[RECONTEO] " + obs).strip()
 
     fila = [
-        sesion["IdSesion"], tiempo.ahora().isoformat(sep=" ", timespec="microseconds"), usuario["Usuario"], usuario["NombreCompleto"],
+        sesion["IdSesion"], ahora(), usuario["Usuario"], usuario["NombreCompleto"],
         limpiar_codigo(producto.get("CodigoBarras", "")),
         limpiar_codigo(producto.get("CodigoProducto", "")),
         producto.get("Producto", ""), producto.get("Categoria", ""), producto.get("Sucursal", ""),
         stock_sistema, stock_fisico, diferencia, costo, valor_faltante, valor_sobrante,
-        costo_diferencia, tipo, metodo, obs, vencidos, vence
+        costo_diferencia, tipo, metodo, obs
     ]
-    obtener_hoja("conteos").append_row(fila, value_input_option="RAW")
+    obtener_hoja("conteos").append_row(fila, value_input_option="USER_ENTERED")
     cargar_conteos.clear()
     if not es_reconteo and es_diferencia_critica(stock_sistema, stock_fisico, costo):
         try:
@@ -698,28 +599,16 @@ def guardar_conteo(sesion, usuario, producto, stock_fisico, metodo="Escáner", o
         except Exception:
             registrar_auditoria("ALERTA_RECONTEO", f"Pendiente de solicitud: {producto.get('Producto', '')}", sesion["IdSesion"])
     if es_reconteo:
-        try:
-            resolver_reconteo(sesion, producto, usuario, anterior.get("StockFisico", ""), stock_fisico)
-        except Exception as exc:
-            errores.registrar_error("resolver reconteo después de guardar", exc)
+        resolver_reconteo(sesion, producto, usuario, anterior.get("StockFisico", ""), stock_fisico)
         registrar_auditoria(
             "RECONTEO",
             f"{producto.get('Producto', '')} · físico {stock_fisico:,.0f} · sistema {stock_sistema:,.0f} · {tipo}",
             sesion["IdSesion"],
         )
-    else:
-        registrar_auditoria("CONTEO", f"{producto.get('Producto','')} · {stock_fisico:g} unidades ({vencidos:g} vencidas) · {metodo}", sesion["IdSesion"])
     return tipo, diferencia, valor_faltante, valor_sobrante
 
 
-@operacion_inventario
 def crear_sesion(nombre, sucursal, usuario, observacion=""):
-    if not permisos.tiene(usuario, "sesiones"):
-        raise ValueError("No tienes permiso para crear sesiones.")
-    refrescar_tabla("sesiones", cargar_sesiones)
-    d = cargar_sesiones()
-    if ((d["Estado"].str.upper() == "ABIERTA") & (d["Sucursal"].str.strip().str.casefold() == sucursal.strip().casefold())).any():
-        raise ValueError("Ya existe una sesión abierta en esta sucursal. Continúa esa sesión.")
     id_sesion = generar_id_sesion()
     fila = [
         id_sesion, ahora(), "", nombre.strip(), usuario["Usuario"],
@@ -728,19 +617,11 @@ def crear_sesion(nombre, sucursal, usuario, observacion=""):
     guardar_universo_sesion(id_sesion, sucursal.strip())
     obtener_hoja("sesiones").append_row(fila, value_input_option="USER_ENTERED")
     cargar_sesiones.clear()
-    st.session_state.inventario_sesion_activa = id_sesion
     registrar_auditoria("CREAR_SESION", f"{nombre.strip()} · {sucursal.strip()}", id_sesion)
     return id_sesion
 
 
-@operacion_inventario
 def cerrar_sesion(id_sesion, detalle=""):
-    if not permisos.tiene(st.session_state.get("usuario"), "sesiones"):
-        raise ValueError("No tienes permiso para cerrar sesiones.")
-    refrescar_tabla("sesiones", cargar_sesiones)
-    autorizadas = cargar_sesiones()
-    if not ((autorizadas["IdSesion"].astype(str) == str(id_sesion)) & (autorizadas["Estado"].str.upper() == "ABIERTA")).any():
-        return False
     ws = obtener_hoja("sesiones")
     # Acción poco frecuente: una sola lectura directa para localizar la fila.
     valores = ws.get_all_values()
@@ -753,33 +634,14 @@ def cerrar_sesion(id_sesion, detalle=""):
         idx_estado = headers.index("Estado")
         for n, fila in enumerate(valores[1:], start=2):
             if len(fila) > idx_id and fila[idx_id] == str(id_sesion):
-                fila = list(fila) + [""] * (len(headers) - len(fila))
-                fila[idx_fin], fila[idx_estado] = ahora(), "CERRADA"
-                ws.update(f"A{n}", [fila], value_input_option="RAW")
+                ws.update_cell(n, idx_fin + 1, ahora())
+                ws.update_cell(n, idx_estado + 1, "CERRADA")
                 cargar_sesiones.clear()
                 registrar_auditoria("CERRAR_SESION", detalle, id_sesion)
                 return True
     except Exception:
         raise
     return False
-
-
-@operacion_inventario
-def finalizar_sesion(sesion, observacion):
-    refrescar_tabla("conteos", cargar_conteos)
-    refrescar_tabla("conteos_zona", cargar_conteos_zona)
-    refrescar_tabla("sesiones", cargar_sesiones)
-    sid = sesion["IdSesion"]
-    resumen = calcular_resumen(sid)
-    if resumen["Estado"] != "ABIERTA":
-        raise ValueError("La sesión ya no está abierta.")
-    if resumen["ProductosPendientes"] and not observacion.strip():
-        raise ValueError("Indica el motivo del cierre parcial.")
-    if not cerrar_sesion(sid, observacion):
-        raise ValueError("No se pudo cerrar la sesión.")
-    resumen.update(Estado="CERRADA", ObservacionCierre=observacion.strip())
-    guardar_resumen(resumen)
-    return resumen
 
 
 def calcular_resumen(id_sesion):

@@ -24,7 +24,7 @@ CAMPOS_PRODUCTO = {
     "Unidad": ["unidad", "um", "u m", "unidad de medida", "medida", "und"],
     "Sucursal": ["sucursal", "tienda", "almacen", "local", "bodega", "sede"],
     "StockSistema": ["stock", "stock sistema", "existencia", "existencias", "cantidad", "saldo", "stock actual", "inventario"],
-    "CostoUnitario": ["costo", "costo unitario", "costo unit", "precio costo", "costo promedio", "costo compra", "precio compra", "precio de compra", "costo*"],
+    "CostoUnitario": ["costo", "costo unitario", "costo unit", "precio costo", "costo promedio", "costo compra", "costo*"],
     "PrecioVenta": ["precio", "p venta", "pv", "precio venta", "precio de venta", "pvp", "precio publico", "precio unitario"],
     "Estado": ["estado", "activo", "status"],
     "StockMinimo": ["stock minimo", "minimo", "stock min", "punto de reposicion", "min"],
@@ -134,7 +134,7 @@ def sugerir_mapeo(columnas, campos):
 
 # ---------- productos ----------
 def _clave(sucursal, barras, codigo):
-    return (str(sucursal).strip().casefold(), (limpiar_codigo(barras) or limpiar_codigo(codigo)).casefold())
+    return (str(sucursal).strip().casefold(), limpiar_codigo(barras) or limpiar_codigo(codigo))
 
 
 def _numero(v):
@@ -199,7 +199,6 @@ def escribir_productos(datos, df, modo="agregar_nuevos"):
         cel = lambda c: r[pos[c]] if c in pos and pos[c] < len(r) else ""
         existentes[_clave(cel("Sucursal"), cel("CodigoBarras"), cel("CodigoProducto"))] = idx
     nuevos, actualizados, omitidos = [], 0, 0
-    editados = {}
     for reg in df.to_dict("records"):
         k = _clave(reg["Sucursal"], reg["CodigoBarras"], reg["CodigoProducto"])
         if k in existentes:
@@ -210,22 +209,13 @@ def escribir_productos(datos, df, modo="agregar_nuevos"):
                     if h in reg:
                         fila[pos[h]] = str(reg[h])
                 actualizados += 1
-                editados[existentes[k]+1] = fila
             else:
                 omitidos += 1
         else:
             nuevos.append(fila_de(reg))
-    if editados:
-        # No borrar ni reescribir el catálogo completo para actualizar algunos productos.
-        if hasattr(t, "_ws"):
-            paquetes = [{"range": f"A{n}", "values": [fila]} for n, fila in editados.items()]
-            for i in range(0,len(paquetes),200):
-                bloque=paquetes[i:i+200]
-                t._escribir(lambda: t._ws.batch_update(bloque, value_input_option="RAW"))
-        else:
-            for n,fila in editados.items():
-                t.update(f"A{n}",[fila],value_input_option="RAW")
-    if nuevos:
+    if actualizados:
+        t.reemplazar_todo(grid + nuevos)
+    elif nuevos:
         t.append_rows(nuevos, value_input_option="RAW")
     return {"nuevos": len(nuevos), "actualizados": actualizados, "omitidos": omitidos}
 
