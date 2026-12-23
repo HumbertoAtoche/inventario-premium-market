@@ -263,17 +263,17 @@ CSS = """
 .stApp [data-testid="stMain"] :is([data-testid="stButton"],[data-testid="stFormSubmitButton"],[data-testid="stDownloadButton"]) button:disabled * {
     color: #8a8a8a !important;
 }
-.stApp { background: #eaf2f7; }
+.stApp { background: #f7f7f5; }
 .stApp [data-testid="stSidebar"] { background: #27536b; border-right: 0; }
 .stApp [data-testid="stSidebar"] [data-testid="stButton"] button * { color: #e3eef4 !important; }
 .stApp [data-testid="stSidebar"] [data-testid="stButton"] button:hover { background: #356780 !important; }
-.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #eaf2f7 !important; box-shadow: none !important; }
-.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #173b4f !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #f7f7f5 !important; box-shadow: none !important; }
+.stApp [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #1f1f1f !important; }
 .stApp [data-testid="stSidebar"] :is(.grupo, .usuario, .usuario span, summary, summary *) { color: #cfe0ea !important; }
 .stApp .marca { background: #fff; border: 0; border-radius: 12px; padding: 10px; margin-top: 8px; }
-.stApp .titulo { color: #173b4f; border: 0; background: #fff; border-radius: 10px; padding: 14px 18px; }
+.stApp .titulo { color: #1f1f1f; border: 0; background: #fff; border-radius: 10px; padding: 14px 18px; }
 .stApp [data-testid="stMain"] [data-testid="stMetric"] { border: 0 !important; }
-.tablero { display: grid; gap: 14px; margin-bottom: 14px; color: #173b4f; }
+.tablero { display: grid; gap: 14px; margin-bottom: 14px; color: #1f1f1f; }
 .fila-kpi { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
 .fila-graf { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
 .caja { background: #fff; border-radius: 12px; padding: 16px; min-width: 0; }
@@ -283,25 +283,39 @@ CSS = """
 .dona { width: 150px; height: 150px; border-radius: 50%; margin: 14px auto; display: grid; place-items: center; }
 .dona span { background: #fff; width: 96px; height: 96px; border-radius: 50%; display: grid; place-items: center; font-size: 1.4rem; font-weight: 700; }
 .barra { display: grid; grid-template-columns: 38% 1fr auto; gap: 8px; align-items: center; font-size: .76rem; margin-top: 8px; }
-.barra i { display: block; height: 9px; border-radius: 5px; background: #527f99; }
+.barra i { display: block; height: 9px; border-radius: 5px; background: #2e7d32; }
 html body .stApp section[data-testid="stSidebar"][data-testid="stSidebar"] { background: #27536b !important; background-image: none !important; }
 html body .stApp section[data-testid="stSidebar"] > div, html body .stApp [data-testid="stSidebarContent"] { background: transparent !important; }
 html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button { background: transparent !important; min-height: 34px !important; }
 html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button * { color: #eef6fa !important; opacity: 1 !important; }
-html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #eaf2f7 !important; }
-html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #173b4f !important; }
-.avatar { width: 58px; height: 58px; border-radius: 50%; background: #eaf2f7; color: #173b4f !important; display: grid; place-items: center; margin: 0 auto 6px; font-size: 1.4rem; font-weight: 700; }
+html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #f7f7f5 !important; }
+html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #1f1f1f !important; }
+.avatar { width: 58px; height: 58px; border-radius: 50%; background: #f7f7f5; color: #1f1f1f !important; display: grid; place-items: center; margin: 0 auto 6px; font-size: 1.4rem; font-weight: 700; }
 .stApp .usuario { text-align: center; }
-.tablero-2 { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.3fr) minmax(0,1.3fr); gap: 14px; color: #173b4f; margin-bottom: 14px; }
+.tablero-2 { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.3fr) minmax(0,1.3fr); gap: 14px; color: #1f1f1f; margin-bottom: 14px; }
 .tablero-2 .top { grid-column: 3; grid-row: 1 / span 2; }
 .tablero-2 .ancha { grid-column: 1 / span 2; }
 .columnas { display: flex; align-items: flex-end; gap: 12px; height: 170px; margin-top: 12px; }
 .columnas > div { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; text-align: center; font-size: .7rem; }
 .columnas p { display: flex; align-items: flex-end; justify-content: center; gap: 3px; height: 140px; margin: 0; }
-.columnas i { width: 40%; max-width: 22px; background: #527f99; border-radius: 4px 4px 0 0; }
-.columnas i + i { background: #d98b6c; }
+.columnas i { width: 40%; max-width: 22px; background: #2e7d32; border-radius: 4px 4px 0 0; }
+.columnas i + i { background: #d32630; }
 .columnas span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 1100px) { .tablero-2 { grid-template-columns: minmax(0,1fr); } .tablero-2 > div { grid-column: auto !important; grid-row: auto !important; } }
+img.avatar { object-fit: cover; width: 72px; height: 72px; display: block; }
+html body .stApp [data-testid="stSidebar"] .usuario strong { color: #fff !important; }
+html body .stApp section[data-testid="stSidebar"][data-testid="stSidebar"] { background: #fff !important; border-right: 1px solid #e8e8e8 !important; }
+html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button * { color: #333 !important; }
+html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button:hover { background: #f4f4f2 !important; }
+html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] { background: #d32630 !important; }
+html body .stApp section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] * { color: #fff !important; }
+html body .stApp section[data-testid="stSidebar"] .grupo { color: #2e7d32 !important; }
+html body .stApp section[data-testid="stSidebar"] .usuario strong { color: #1f1f1f !important; }
+html body .stApp section[data-testid="stSidebar"] :is(.usuario span, summary, summary *) { color: #666 !important; }
+html body .stApp section[data-testid="stSidebar"] .avatar { border: 3px solid #2e7d32; }
+.stApp .titulo { border-left: 6px solid #d32630; color: #1f1f1f; }
+.kpi, .kpi.alerta { border: 1px solid #e8e8e8; border-top: 4px solid #2e7d32; background: #fff; }
+.kpi.alerta { border-top-color: #d32630; }
 </style>
 """
 
@@ -1496,10 +1510,10 @@ def tablero_resumen(lista, contados, vencen):
         f'<div class="caja"><strong>Valor del inventario</strong><p>A precio de venta</p><h3>S/ {venta:,.0f}</h3>'
         f'<p>A precio de compra</p><h3>S/ {costo:,.0f}</h3></div>'
         f'<div class="caja"><strong>Avance del conteo</strong>'
-        f'<div class="dona" style="background:conic-gradient(#527f99 {avance}%, #c5d9e4 0)"><span>{avance}%</span></div>'
+        f'<div class="dona" style="background:conic-gradient(#2e7d32 {avance}%, #e6e6e6 0)"><span>{avance}%</span></div>'
         f'<div style="text-align:center">{contados} de {len(productos)} productos</div></div>'
         f'<div class="caja top"><strong>Top 10 categorías por valor</strong>{barras}</div>'
-        f'<div class="caja ancha"><strong>Venta (azul) y compra (naranja) por categoría</strong>'
+        f'<div class="caja ancha"><strong>Venta (verde) y compra (rojo) por categoría</strong>'
         f'<div class="columnas">{grupos}</div></div></div>',
         unsafe_allow_html=True)
 
@@ -1587,11 +1601,32 @@ ICONOS = {
 }
 
 
+# Usuario (en minúsculas) -> nombre del archivo de su foto en la carpeta assets.
+FOTOS = {
+    "humberto": "75895270",
+}
+
+
+def avatar(usuario):
+    """Foto del usuario; si no existe, su inicial."""
+    archivo = FOTOS.get(usuario.strip().lower())
+    carpeta = os.path.join(BASE_DIR, "assets")
+    if archivo and os.path.isdir(carpeta):
+        for nombre in os.listdir(carpeta):
+            base, ext = os.path.splitext(nombre)
+            if base == archivo and ext.lower() in (".jpg", ".jpeg", ".png"):
+                tipo = "image/png" if ext.lower() == ".png" else "image/jpeg"
+                with open(os.path.join(carpeta, nombre), "rb") as f:
+                    datos = base64.b64encode(f.read()).decode("ascii")
+                return f'<img class="avatar" src="data:{tipo};base64,{datos}" alt="Foto">'
+    return f'<div class="avatar">{html.escape(usuario[:1].upper())}</div>'
+
+
 def datos_usuario():
     usuario = nombre_usuario()
     sucursal = st.session_state.get("sucursal")
     detalle = sucursal if isinstance(sucursal, str) else "Usuario conectado"
-    st.markdown(f'<div class="usuario"><div class="avatar">{html.escape(usuario[:1].upper())}</div><strong>{html.escape(str(usuario))}</strong>'
+    st.markdown(f'<div class="usuario">{avatar(usuario)}<strong>{html.escape(str(usuario))}</strong>'
                 f'<span>{html.escape(detalle)}</span></div>', unsafe_allow_html=True)
 
 
