@@ -381,6 +381,10 @@ CSS_MOVIL_FINAL = """
     .stApp .st-key-pm_precios .mobile-note {font-size:.83rem!important;padding:8px!important;}
     .stApp .st-key-premium_portada {width:100%!important;max-width:420px!important;padding:16px!important;}
 }
+@media (max-width:900px) {
+    html body .stApp [data-testid="stMain"] .st-key-pm_venc_tramos [data-testid="stHorizontalBlock"] {flex-direction:row!important;flex-wrap:wrap!important;}
+    html body .stApp [data-testid="stMain"] .st-key-pm_venc_tramos [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {flex:1 1 calc(50% - 8px)!important;width:calc(50% - 8px)!important;}
+}
 @media(max-width:360px) {
     .stApp .price-info-grid {grid-template-columns:minmax(0,1fr)!important;}
     .stApp .st-key-premium_movil_nav button [data-testid="stIconMaterial"] {display:none!important;}
@@ -1065,7 +1069,7 @@ def pantalla_cierre():
     if not conteo:
         st.info("Todavía no hay productos contados en «Conteo con lector».")
         return
-    st.caption(f"Stock comparado con el listado subido el {lista['fecha']}. "
+    st.caption(f"Stock comparado con {'el listado subido el ' + lista['fecha'] if lista.get('fecha') else 'el catálogo vigente'}. "
                "Incluye los conteos de todos los usuarios.")
     completo = st.checkbox("El inventario fue completo: lo no escaneado cuenta como faltante")
     base = st.radio("Valorizar el desfase a", ["Precio de venta", "Precio de compra"], horizontal=True)
@@ -2481,7 +2485,8 @@ def pantalla_caja():
             st.metric("Total", f"S/ {sum(n * productos[k][1] for k, n in validos.items()):,.2f}")
             st.button("Nueva cotización", on_click=coti.clear, use_container_width=True)
 
-    st.caption(f"Precios de la lista cargada el {lista['fecha']}.")
+    st.caption(f"Precios de la lista cargada el {lista['fecha']}." if lista.get("fecha")
+               else "Precios vigentes del catálogo.")
 
 
 def pantalla_precios_actual():
@@ -2856,8 +2861,9 @@ def pantalla_vencimientos():
         st.success("Verificación guardada. El historial se conserva.")
     tramos = [("Vencidos",df["Días restantes"]<0),("Hoy a 7 días",df["Días restantes"].between(0,7)),
               ("8 a 15 días",df["Días restantes"].between(8,15)),("16 a 30 días",df["Días restantes"].between(16,30))]
-    for col,(titulo,filtro) in zip(st.columns(4),tramos):
-        col.metric(titulo,df.loc[filtro,"Código"].nunique(),help="Productos únicos dentro de este plazo")
+    with st.container(key="pm_venc_tramos"):
+        for col,(titulo,filtro) in zip(st.columns(4),tramos):
+            col.metric(titulo,df.loc[filtro,"Código"].nunique(),help="Productos únicos dentro de este plazo")
     pendientes = df[df["Días restantes"]<=30]
     if not pendientes.empty:
         st.warning(f"{pendientes['Código'].nunique()} productos con fecha vencida o próxima (30 días). Revisa y verifica físicamente.")
