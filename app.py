@@ -2558,6 +2558,63 @@ def registrar_reposicion_importacion(lista, registros_anteriores, plan):
         })
 
 
+def actualizar_agotados_actuales(lista):
+    """Añade a reposición los productos ACTIVOS cuyo stock oficial actual es 0.
+
+    Consulta el catálogo vigente (Google Sheets mediante leer_lista), por lo que
+    no depende de que el usuario vuelva a importar una base de Negosy.
+    """
+    historial = lista.setdefault("reposicion", [])
+    pendientes_por_identidad = {
+        str(x.get("identidad", "")): x for x in historial
+        if x.get("pendiente", True) and x.get("identidad")
+    }
+    agregados = 0
+    modificados = False
+    fecha = ahora().strftime("%d/%m/%Y %H:%M")
+    for clave, extra in lista.get("extras", {}).items():
+        fila = extra.get("fila", {})
+        stock = pd.to_numeric(fila.get("STOCK", fila.get("StockSistema", 0)), errors="coerce")
+        if pd.isna(stock) or float(stock) > 0:
+            continue
+        sku = str(extra.get("sku", fila.get("SKU", ""))).strip()
+        barra = str(fila.get("CODIGO BARRAS", "")).strip()
+        ident = identidad_reposicion({"CodigoProducto": sku, "CodigoBarras": barra})
+        if not ident:
+            ident = "CAT:" + str(clave).strip().upper()
+        existente = pendientes_por_identidad.get(ident)
+        if existente:
+            # Mantener la alerta abierta y subirla a prioridad inmediata.
+            existente["stock_actual"] = 0
+            existente["tipo"] = "AGOTADO · PRIORIDAD INMEDIATA"
+            existente["prioridad"] = 1
+            cantidad_existente = pd.to_numeric(existente.get("cantidad_compra", 1), errors="coerce")
+            existente["cantidad_compra"] = max(1, int(cantidad_existente)) if pd.notna(cantidad_existente) else 1
+            modificados = True
+            continue
+        costo = pd.to_numeric(fila.get("PRECIO COMPRA", fila.get("CostoUnitario", 0)), errors="coerce")
+        precio = pd.to_numeric(fila.get("PRECIO VENTA", fila.get("PrecioVenta", 0)), errors="coerce")
+        minimo = pd.to_numeric(fila.get("STOCK MINIMO", fila.get("StockMinimo", 0)), errors="coerce")
+        cantidad = max(1, int(math.ceil(float(minimo)))) if pd.notna(minimo) and float(minimo) > 0 else 1
+        nombre = str(fila.get("PRODUCTO", "")).strip() or str(lista.get("productos", {}).get(clave, [""])[0])
+        clave_evento = hashlib.sha1(f"agotado|{ident}|{time.time_ns()}".encode()).hexdigest()[:14]
+        evento = {
+            "id": clave_evento, "identidad": ident, "sku": sku, "codigo": barra,
+            "producto": nombre, "categoria": str(fila.get("CATEGORÍA", extra.get("categoria", ""))),
+            "stock_anterior": 0, "stock_actual": 0, "cantidad_sugerida": cantidad,
+            "costo": float(costo) if pd.notna(costo) else 0,
+            "precio": float(precio) if pd.notna(precio) else 0,
+            "fecha_salida": fecha, "pendiente": True, "cantidad_compra": cantidad,
+            "fecha_reingreso": "", "tipo": "AGOTADO · PRIORIDAD INMEDIATA", "prioridad": 1
+        }
+        historial.append(evento)
+        pendientes_por_identidad[ident] = evento
+        agregados += 1
+    if agregados or modificados:
+        escribir_lista(lista)
+    return agregados
+
+
 def guardar_cantidades_reposicion(edicion):
     lista = leer_historial_lista()
     por_id = {str(x.get("id")): x for x in lista.get("reposicion", [])}
@@ -2571,7 +2628,10 @@ def guardar_cantidades_reposicion(edicion):
 
 def pantalla_reposicion():
     titulo_simple("Reposición de productos")
-    lista = leer_historial_lista()
+    # El stock agotado se detecta directamente en el inventario oficial actual,
+    # sin esperar una nueva importación completa de Negosy.
+    lista = leer_lista()
+    actualizar_agotados_actuales(lista)
     historial = lista.get("reposicion", [])
     pendientes = [x for x in historial if x.get("pendiente", True)]
     repuestos = [x for x in historial if not x.get("pendiente", True)]
@@ -2582,14 +2642,18 @@ def pantalla_reposicion():
     inversion = sum(float(x.get("cantidad_compra", 0) or 0) * float(x.get("costo", 0) or 0) for x in pendientes)
     c3.metric("Compra planificada", f"S/ {inversion:,.2f}")
 
-    st.info("La reposición prioriza caídas importantes de stock para evitar sugerir compras por cada venta pequeña. Se genera una alerta cuando la disminución es de al menos 3 unidades y representa como mínimo el 30% del stock anterior (por ejemplo, 10→5 o 3→0). Puedes ajustar la cantidad antes de descargar tu pedido.")
+    st.info("PRIORIDAD INMEDIATA: los productos activos con stock 0 aparecen aquí automáticamente, aunque todavía no hayas cargado una nueva base de Negosy. Debajo se muestran las reducciones importantes detectadas entre cargas; las ventas pequeñas no generan alertas. Revisa y ajusta las cantidades antes de descargar tu pedido.")
     tab_pend, tab_hist = st.tabs([f"Por reponer ({len(pendientes)})", f"Historial ({len(historial)})"])
     with tab_pend:
         if not pendientes:
-            st.success("No hay productos pendientes de reposición. Cuando una carga nueva retire productos del catálogo, aparecerán aquí.")
+            st.success("No hay productos agotados ni reducciones importantes pendientes en el inventario actual.")
         else:
+            pendientes = sorted(pendientes, key=lambda x: (0 if float(x.get("stock_actual", 0) or 0) <= 0 else 1,
+                                                            -float(x.get("cantidad_sugerida", 0) or 0),
+                                                            str(x.get("producto", "")).casefold()))
             df = pd.DataFrame([{
-                "ID": x.get("id", ""), "Producto": x.get("producto", ""),
+                "ID": x.get("id", ""), "Prioridad": "URGENTE" if float(x.get("stock_actual", 0) or 0) <= 0 else "Preventiva",
+                "Producto": x.get("producto", ""),
                 "SKU": x.get("sku", ""), "Código de barras": x.get("codigo", ""),
                 "Categoría": x.get("categoria", ""),
                 "Stock anterior": x.get("stock_anterior", 0),
@@ -2638,7 +2702,7 @@ def pantalla_reposicion():
             st.download_button("Descargar lista de compra (Excel)", excel({"Reposicion": exportar}),
                                file_name="lista_reposicion_premium_market.xlsx", mime=MIME_EXCEL,
                                key="reposicion_descargar", use_container_width=True)
-            st.caption("Las alertas corresponden a disminuciones relevantes de stock entre cargas completas. No representan necesariamente ventas exactas; pueden incluir ajustes o mermas. La cantidad de compra es editable.")
+            st.caption("Los agotados se leen del inventario oficial en tiempo real y se muestran primero. Las alertas preventivas comparan cargas completas; pueden incluir ajustes o mermas y no representan necesariamente ventas exactas. La cantidad de compra es editable.")
 
     with tab_hist:
         if not historial:
