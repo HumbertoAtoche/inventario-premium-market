@@ -2480,7 +2480,12 @@ def identidad_reposicion(registro):
 
 
 def registrar_reposicion_importacion(lista, registros_anteriores, plan):
-    """Detecta productos que desaparecen de una carga completa y los que regresan."""
+    """Registra disminuciones de stock y productos que desaparecen de una carga completa.
+
+    La identidad prioriza SKU para soportar cambios de código de barras. Cada
+    importación compara el stock de la última base con el stock nuevo; una
+    disminución se convierte en una sugerencia de compra por la diferencia.
+    """
     activos_antes = {}
     for r in registros_anteriores.values():
         if not estado_activo(r.get("Estado")):
@@ -2498,39 +2503,58 @@ def registrar_reposicion_importacion(lista, registros_anteriores, plan):
     historial = lista.setdefault("reposicion", [])
     fecha = ahora().strftime("%d/%m/%Y %H:%M")
 
-    # Si reaparece en Negosy, deja de estar pendiente, pero conserva el evento.
-    pendientes = {}
-    for evento in historial:
-        if evento.get("pendiente", True):
-            pendientes[evento.get("identidad", "")] = evento
-    for ident, evento in pendientes.items():
-        if ident in actuales:
-            evento["pendiente"] = False
-            evento["fecha_reingreso"] = fecha
+    # Una subida de stock respecto de la base anterior indica que el producto
+    # volvió a abastecerse: se cierran las alertas anteriores de ese producto.
+    for ident, nuevo in actuales.items():
+        anterior = activos_antes.get(ident)
+        if anterior is None:
+            continue
+        stock_ant = pd.to_numeric(anterior.get("StockSistema", 0), errors="coerce")
+        stock_nuevo = pd.to_numeric(nuevo.get("StockSistema", 0), errors="coerce")
+        stock_ant = float(stock_ant) if pd.notna(stock_ant) else 0.0
+        stock_nuevo = float(stock_nuevo) if pd.notna(stock_nuevo) else 0.0
+        if stock_nuevo > stock_ant:
+            for evento in historial:
+                if evento.get("identidad") == ident and evento.get("pendiente", True):
+                    evento["pendiente"] = False
+                    evento["fecha_reingreso"] = fecha
+                    evento["motivo_cierre"] = "Stock aumentó en la nueva carga"
 
-    # Solo se genera una alerta cuando un producto activo desaparece de esta carga.
-    for ident, r in activos_antes.items():
-        if ident in actuales:
+    # Cada reducción se registra como un movimiento de reposición independiente.
+    # Si el producto ya no aparece, el stock actual se considera 0.
+    for ident, anterior in activos_antes.items():
+        nuevo = actuales.get(ident)
+        stock_ant = pd.to_numeric(anterior.get("StockSistema", 0), errors="coerce")
+        stock_ant = float(stock_ant) if pd.notna(stock_ant) else 0.0
+        stock_nuevo = 0.0
+        if nuevo is not None:
+            valor = pd.to_numeric(nuevo.get("StockSistema", 0), errors="coerce")
+            stock_nuevo = float(valor) if pd.notna(valor) else 0.0
+        disminucion = max(0.0, stock_ant - stock_nuevo)
+        # Evita convertir cada venta pequeña en una orden de compra.
+        # Solo se considera una caída relevante cuando representa al menos
+        # 3 unidades y, además, el 30% del stock que había en la base anterior.
+        # Así, por ejemplo, 10→5 y 3→0 sí califican; 20→19 no.
+        umbral_rotacion = max(3.0, stock_ant * 0.30)
+        if disminucion < umbral_rotacion:
             continue
-        evento_abierto = next((e for e in reversed(historial)
-                               if e.get("identidad") == ident and e.get("pendiente", True)), None)
-        if evento_abierto:
-            continue
-        sku = str(r.get("CodigoProducto", "")).strip()
-        barra = str(r.get("CodigoBarras", "")).strip()
-        nombre = str(r.get("Producto", "")).strip()
-        stock = pd.to_numeric(r.get("StockSistema", 0), errors="coerce")
-        costo = pd.to_numeric(r.get("CostoUnitario", 0), errors="coerce")
-        precio = pd.to_numeric(r.get("PrecioVenta", 0), errors="coerce")
-        clave = hashlib.sha1(f"{ident}|{time.time_ns()}".encode()).hexdigest()[:14]
+
+        sku = str(anterior.get("CodigoProducto", "")).strip()
+        barra = str(anterior.get("CodigoBarras", "")).strip()
+        nombre = str(anterior.get("Producto", "")).strip()
+        costo = pd.to_numeric((nuevo or anterior).get("CostoUnitario", 0), errors="coerce")
+        precio = pd.to_numeric((nuevo or anterior).get("PrecioVenta", 0), errors="coerce")
+        clave = hashlib.sha1(f"{ident}|{fecha}|{time.time_ns()}".encode()).hexdigest()[:14]
         historial.append({
             "id": clave, "identidad": ident, "sku": sku, "codigo": barra,
-            "producto": nombre, "categoria": str(r.get("Categoria", "")),
-            "stock_anterior": float(stock) if pd.notna(stock) else 0,
+            "producto": nombre, "categoria": str(anterior.get("Categoria", "")),
+            "stock_anterior": stock_ant, "stock_actual": stock_nuevo,
+            "cantidad_sugerida": disminucion,
             "costo": float(costo) if pd.notna(costo) else 0,
             "precio": float(precio) if pd.notna(precio) else 0,
             "fecha_salida": fecha, "pendiente": True,
-            "cantidad_compra": 0, "fecha_reingreso": ""
+            "cantidad_compra": int(math.ceil(disminucion)), "fecha_reingreso": "",
+            "tipo": "Agotado" if stock_nuevo <= 0 else "Stock reducido"
         })
 
 
@@ -2552,21 +2576,13 @@ def pantalla_reposicion():
     pendientes = [x for x in historial if x.get("pendiente", True)]
     repuestos = [x for x in historial if not x.get("pendiente", True)]
 
-    st.markdown("""
-    <div style="background:linear-gradient(120deg,#102b46,#174b70);padding:20px 22px;border-radius:16px;color:white;margin:4px 0 18px 0">
-      <div style="font-size:12px;letter-spacing:1.2px;opacity:.8;font-weight:700">PREMIUM MARKET · COMPRAS</div>
-      <div style="font-size:25px;font-weight:750;margin-top:5px">Lo que falta, listo para reponer.</div>
-      <div style="font-size:13px;opacity:.86;margin-top:5px">Comparación automática entre tus cargas completas de Negosy.</div>
-    </div>
-    """, unsafe_allow_html=True)
-
     c1, c2, c3 = st.columns(3)
     c1.metric("Por reponer", f"{len(pendientes):,}")
     c2.metric("Ya regresaron", f"{len(repuestos):,}")
     inversion = sum(float(x.get("cantidad_compra", 0) or 0) * float(x.get("costo", 0) or 0) for x in pendientes)
     c3.metric("Compra planificada", f"S/ {inversion:,.2f}")
 
-    st.info("Un producto entra aquí cuando estaba activo en la carga anterior y ya no aparece en la nueva. La app conserva su nombre, SKU, código y último costo/stock conocido. Revisa la lista antes de emitir tu pedido.")
+    st.info("La reposición prioriza caídas importantes de stock para evitar sugerir compras por cada venta pequeña. Se genera una alerta cuando la disminución es de al menos 3 unidades y representa como mínimo el 30% del stock anterior (por ejemplo, 10→5 o 3→0). Puedes ajustar la cantidad antes de descargar tu pedido.")
     tab_pend, tab_hist = st.tabs([f"Por reponer ({len(pendientes)})", f"Historial ({len(historial)})"])
     with tab_pend:
         if not pendientes:
@@ -2576,9 +2592,12 @@ def pantalla_reposicion():
                 "ID": x.get("id", ""), "Producto": x.get("producto", ""),
                 "SKU": x.get("sku", ""), "Código de barras": x.get("codigo", ""),
                 "Categoría": x.get("categoria", ""),
-                "Último stock": x.get("stock_anterior", 0),
+                "Stock anterior": x.get("stock_anterior", 0),
+                "Stock actual": x.get("stock_actual", 0),
+                "Disminución": x.get("cantidad_sugerida", x.get("stock_anterior", 0)),
+                "Motivo": x.get("tipo", "Agotado"),
                 "Costo unitario (S/)": x.get("costo", 0),
-                "Cantidad a comprar": x.get("cantidad_compra", 0),
+                "Cantidad a comprar": x.get("cantidad_compra", x.get("cantidad_sugerida", 0)),
                 "Fecha detectado": x.get("fecha_salida", "")
             } for x in pendientes])
             filtro = st.text_input("Buscar producto, SKU o código", key="reposicion_buscar", placeholder="Escribe para filtrar…")
@@ -2595,7 +2614,10 @@ def pantalla_reposicion():
                     "SKU": st.column_config.TextColumn(disabled=True),
                     "Código de barras": st.column_config.TextColumn(disabled=True),
                     "Categoría": st.column_config.TextColumn(disabled=True),
-                    "Último stock": st.column_config.NumberColumn(disabled=True, format="%.2f"),
+                    "Stock anterior": st.column_config.NumberColumn(disabled=True, format="%.2f"),
+                    "Stock actual": st.column_config.NumberColumn(disabled=True, format="%.2f"),
+                    "Disminución": st.column_config.NumberColumn(disabled=True, format="%.2f"),
+                    "Motivo": st.column_config.TextColumn(disabled=True),
                     "Costo unitario (S/)": st.column_config.NumberColumn(disabled=True, format="S/ %.2f"),
                     "Cantidad a comprar": st.column_config.NumberColumn(min_value=0, step=1, format="%d")
                 },
@@ -2616,7 +2638,7 @@ def pantalla_reposicion():
             st.download_button("Descargar lista de compra (Excel)", excel({"Reposicion": exportar}),
                                file_name="lista_reposicion_premium_market.xlsx", mime=MIME_EXCEL,
                                key="reposicion_descargar", use_container_width=True)
-            st.caption("La cantidad a comprar la defines tú; el último stock es solo una referencia de la última carga, no una existencia física confirmada.")
+            st.caption("Las alertas corresponden a disminuciones relevantes de stock entre cargas completas. No representan necesariamente ventas exactas; pueden incluir ajustes o mermas. La cantidad de compra es editable.")
 
     with tab_hist:
         if not historial:
@@ -2625,7 +2647,10 @@ def pantalla_reposicion():
             dh = pd.DataFrame([{
                 "Estado": "Pendiente" if x.get("pendiente", True) else "Reingresó al catálogo",
                 "Producto": x.get("producto", ""), "SKU": x.get("sku", ""),
-                "Código de barras": x.get("codigo", ""), "Último stock": x.get("stock_anterior", 0),
+                "Código de barras": x.get("codigo", ""),
+                "Stock anterior": x.get("stock_anterior", 0), "Stock actual": x.get("stock_actual", 0),
+                "Cantidad sugerida": x.get("cantidad_sugerida", x.get("stock_anterior", 0)),
+                "Motivo": x.get("tipo", "Agotado"),
                 "Costo unitario (S/)": x.get("costo", 0), "Fecha detectado": x.get("fecha_salida", ""),
                 "Fecha reingreso": x.get("fecha_reingreso", "")
             } for x in reversed(historial)])
