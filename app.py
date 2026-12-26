@@ -2472,6 +2472,169 @@ def resumen_sincronizacion(plan, registros):
             "inactivados": len(activos - nuevos)}
 
 
+def identidad_reposicion(registro):
+    """Identidad estable: prioriza SKU para soportar cambios de código de barras."""
+    sku = limpiar_codigo(registro.get("CodigoProducto", registro.get("SKU", ""))).upper()
+    barra = limpiar_codigo(registro.get("CodigoBarras", registro.get("CODIGO BARRAS", ""))).upper()
+    return ("SKU:" + sku) if sku else (("BAR:" + barra) if barra else "")
+
+
+def registrar_reposicion_importacion(lista, registros_anteriores, plan):
+    """Detecta productos que desaparecen de una carga completa y los que regresan."""
+    activos_antes = {}
+    for r in registros_anteriores.values():
+        if not estado_activo(r.get("Estado")):
+            continue
+        ident = identidad_reposicion(r)
+        if ident:
+            activos_antes[ident] = r
+
+    actuales = {}
+    for r, _fuente in plan.values():
+        ident = identidad_reposicion(r)
+        if ident:
+            actuales[ident] = r
+
+    historial = lista.setdefault("reposicion", [])
+    fecha = ahora().strftime("%d/%m/%Y %H:%M")
+
+    # Si reaparece en Negosy, deja de estar pendiente, pero conserva el evento.
+    pendientes = {}
+    for evento in historial:
+        if evento.get("pendiente", True):
+            pendientes[evento.get("identidad", "")] = evento
+    for ident, evento in pendientes.items():
+        if ident in actuales:
+            evento["pendiente"] = False
+            evento["fecha_reingreso"] = fecha
+
+    # Solo se genera una alerta cuando un producto activo desaparece de esta carga.
+    for ident, r in activos_antes.items():
+        if ident in actuales:
+            continue
+        evento_abierto = next((e for e in reversed(historial)
+                               if e.get("identidad") == ident and e.get("pendiente", True)), None)
+        if evento_abierto:
+            continue
+        sku = str(r.get("CodigoProducto", "")).strip()
+        barra = str(r.get("CodigoBarras", "")).strip()
+        nombre = str(r.get("Producto", "")).strip()
+        stock = pd.to_numeric(r.get("StockSistema", 0), errors="coerce")
+        costo = pd.to_numeric(r.get("CostoUnitario", 0), errors="coerce")
+        precio = pd.to_numeric(r.get("PrecioVenta", 0), errors="coerce")
+        clave = hashlib.sha1(f"{ident}|{time.time_ns()}".encode()).hexdigest()[:14]
+        historial.append({
+            "id": clave, "identidad": ident, "sku": sku, "codigo": barra,
+            "producto": nombre, "categoria": str(r.get("Categoria", "")),
+            "stock_anterior": float(stock) if pd.notna(stock) else 0,
+            "costo": float(costo) if pd.notna(costo) else 0,
+            "precio": float(precio) if pd.notna(precio) else 0,
+            "fecha_salida": fecha, "pendiente": True,
+            "cantidad_compra": 0, "fecha_reingreso": ""
+        })
+
+
+def guardar_cantidades_reposicion(edicion):
+    lista = leer_historial_lista()
+    por_id = {str(x.get("id")): x for x in lista.get("reposicion", [])}
+    for _, fila in edicion.iterrows():
+        evento = por_id.get(str(fila.get("ID", "")))
+        if evento:
+            cantidad = pd.to_numeric(fila.get("Cantidad a comprar", 0), errors="coerce")
+            evento["cantidad_compra"] = max(0, int(cantidad)) if pd.notna(cantidad) else 0
+    escribir_lista(lista)
+
+
+def pantalla_reposicion():
+    titulo_simple("Reposición de productos")
+    lista = leer_historial_lista()
+    historial = lista.get("reposicion", [])
+    pendientes = [x for x in historial if x.get("pendiente", True)]
+    repuestos = [x for x in historial if not x.get("pendiente", True)]
+
+    st.markdown("""
+    <div style="background:linear-gradient(120deg,#102b46,#174b70);padding:20px 22px;border-radius:16px;color:white;margin:4px 0 18px 0">
+      <div style="font-size:12px;letter-spacing:1.2px;opacity:.8;font-weight:700">PREMIUM MARKET · COMPRAS</div>
+      <div style="font-size:25px;font-weight:750;margin-top:5px">Lo que falta, listo para reponer.</div>
+      <div style="font-size:13px;opacity:.86;margin-top:5px">Comparación automática entre tus cargas completas de Negosy.</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Por reponer", f"{len(pendientes):,}")
+    c2.metric("Ya regresaron", f"{len(repuestos):,}")
+    inversion = sum(float(x.get("cantidad_compra", 0) or 0) * float(x.get("costo", 0) or 0) for x in pendientes)
+    c3.metric("Compra planificada", f"S/ {inversion:,.2f}")
+
+    st.info("Un producto entra aquí cuando estaba activo en la carga anterior y ya no aparece en la nueva. La app conserva su nombre, SKU, código y último costo/stock conocido. Revisa la lista antes de emitir tu pedido.")
+    tab_pend, tab_hist = st.tabs([f"Por reponer ({len(pendientes)})", f"Historial ({len(historial)})"])
+    with tab_pend:
+        if not pendientes:
+            st.success("No hay productos pendientes de reposición. Cuando una carga nueva retire productos del catálogo, aparecerán aquí.")
+        else:
+            df = pd.DataFrame([{
+                "ID": x.get("id", ""), "Producto": x.get("producto", ""),
+                "SKU": x.get("sku", ""), "Código de barras": x.get("codigo", ""),
+                "Categoría": x.get("categoria", ""),
+                "Último stock": x.get("stock_anterior", 0),
+                "Costo unitario (S/)": x.get("costo", 0),
+                "Cantidad a comprar": x.get("cantidad_compra", 0),
+                "Fecha detectado": x.get("fecha_salida", "")
+            } for x in pendientes])
+            filtro = st.text_input("Buscar producto, SKU o código", key="reposicion_buscar", placeholder="Escribe para filtrar…")
+            vista = df.copy()
+            if filtro.strip():
+                q = limpio(filtro.strip())
+                mascara = vista.astype(str).apply(lambda col: col.map(lambda v: q in limpio(v))).any(axis=1)
+                vista = vista[mascara]
+            edit = st.data_editor(
+                vista.drop(columns=["ID"]), hide_index=True, use_container_width=True,
+                key="reposicion_editor",
+                column_config={
+                    "Producto": st.column_config.TextColumn(disabled=True),
+                    "SKU": st.column_config.TextColumn(disabled=True),
+                    "Código de barras": st.column_config.TextColumn(disabled=True),
+                    "Categoría": st.column_config.TextColumn(disabled=True),
+                    "Último stock": st.column_config.NumberColumn(disabled=True, format="%.2f"),
+                    "Costo unitario (S/)": st.column_config.NumberColumn(disabled=True, format="S/ %.2f"),
+                    "Cantidad a comprar": st.column_config.NumberColumn(min_value=0, step=1, format="%d")
+                },
+                disabled=[c for c in vista.drop(columns=["ID"]).columns if c != "Cantidad a comprar"]
+            )
+            # El editor mantiene el mismo orden de filas que la vista filtrada.
+            ids = vista["ID"].reset_index(drop=True)
+            edit_guardar = edit.copy()
+            edit_guardar.insert(0, "ID", ids)
+            edit_guardar = edit_guardar.rename(columns={"Cantidad a comprar": "Cantidad a comprar"})
+            if st.button("Guardar cantidades", type="primary", key="reposicion_guardar_cantidades"):
+                guardar_cantidades_reposicion(edit_guardar)
+                st.success("Cantidades guardadas.")
+                st.rerun()
+            exportar = edit_guardar.copy()
+            exportar["Inversión estimada (S/)"] = pd.to_numeric(exportar["Cantidad a comprar"], errors="coerce").fillna(0) * pd.to_numeric(exportar["Costo unitario (S/)"], errors="coerce").fillna(0)
+            exportar = exportar.drop(columns=["ID"])
+            st.download_button("Descargar lista de compra (Excel)", excel({"Reposicion": exportar}),
+                               file_name="lista_reposicion_premium_market.xlsx", mime=MIME_EXCEL,
+                               key="reposicion_descargar", use_container_width=True)
+            st.caption("La cantidad a comprar la defines tú; el último stock es solo una referencia de la última carga, no una existencia física confirmada.")
+
+    with tab_hist:
+        if not historial:
+            st.caption("Todavía no hay movimientos de reposición. Se empezarán a registrar desde la siguiente comparación de cargas.")
+        else:
+            dh = pd.DataFrame([{
+                "Estado": "Pendiente" if x.get("pendiente", True) else "Reingresó al catálogo",
+                "Producto": x.get("producto", ""), "SKU": x.get("sku", ""),
+                "Código de barras": x.get("codigo", ""), "Último stock": x.get("stock_anterior", 0),
+                "Costo unitario (S/)": x.get("costo", 0), "Fecha detectado": x.get("fecha_salida", ""),
+                "Fecha reingreso": x.get("fecha_reingreso", "")
+            } for x in reversed(historial)])
+            st.dataframe(dh, hide_index=True, use_container_width=True)
+            st.download_button("Descargar historial (Excel)", excel({"Historial": dh}),
+                               file_name="historial_reposicion.xlsx", mime=MIME_EXCEL,
+                               key="reposicion_historial_descargar")
+
+
 def importar_catalogo(df, mapeo, archivo, offset):
     """Sincroniza una exportación completa sin eliminar filas ni históricos."""
     if not permisos.tiene(st.session_state.usuario, "importar"):
@@ -2503,6 +2666,7 @@ def importar_catalogo(df, mapeo, archivo, offset):
         registros = {k: filas[ii[-1]] for k, ii in indices.items()}
         plan = planificar_catalogo(out, mapeo, registros)
         res = resumen_sincronizacion(plan, registros)
+        registrar_reposicion_importacion(anterior, registros, plan)
         productos, extras = {}, {}
         for k, (r, fuente) in plan.items():
             f = {str(c): str(v).strip() for c,v in fuentes[fuente].items()}
@@ -3238,6 +3402,7 @@ def ir(ruta):
 
 GRUPOS = {
     "Tienda": ("Precios", "Caja", "Etiquetas", "Cambios"),
+    "Compras": ("Reposición",),
     "Inventario": ("Sesión", "Inventario", "Vencimientos", "Zonas", "Modificados"),
     "Reportes": ("Inicio", "Resultados", "Análisis"),
 }
@@ -3245,7 +3410,7 @@ ICONOS = {
     "Inicio": "dashboard", "Precios": "sell", "Caja": "request_quote", "Etiquetas": "label",
     "Cambios": "trending_up", "Escáner": "barcode_scanner", "Sesión": "add_box", "Inventario": "inventory_2",
     "Vencimientos": "event", "Zonas": "grid_view", "Modificados": "edit_note", "Resultados": "fact_check", "Análisis": "bar_chart",
-    "Importar datos": "upload_file", "Configuración": "settings", "Administración": "group",
+    "Importar datos": "upload_file", "Reposición": "shopping_cart", "Configuración": "settings", "Administración": "group",
     "Seguridad y respaldos": "shield", "Cierre": "task_alt",
 }
 
@@ -3544,8 +3709,11 @@ except Exception as exc:
     st.stop()
 
 PAGINAS["Importar datos"] = ("Importar datos", pantalla_importar_unica)
+PAGINAS["Reposición"] = ("Reposición de productos", pantalla_reposicion)
 PAGINAS["Precios"] = ("Consulta de precios", pantalla_precios_actual)
 PAGINAS["Sesión"] = ("Sesiones", pantalla_sesion_unica)
+if "Importar datos" in permitidas:
+    permitidas.append("Reposición")
 
 # V2.2: consulta para los roles de inventario, actualización según permisos.
 if permisos.tiene(st.session_state.usuario, "movimientos_ver"):
