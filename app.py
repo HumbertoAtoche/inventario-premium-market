@@ -813,6 +813,172 @@ def pantalla_modificados():
                        file_name="reporte_modificados.xlsx", use_container_width=True)
 
 
+
+def guardar_codigo_barras(anterior, nuevo):
+    """Actualiza únicamente el código de barras del producto en el catálogo oficial."""
+    if not permisos.tiene(st.session_state.usuario, "contar"):
+        return "No tienes permiso para actualizar códigos de barras."
+    anterior = limpiar_codigo(anterior).upper()
+    nuevo = limpiar_codigo(nuevo).upper()
+    if not anterior or not nuevo:
+        return "Selecciona un producto e ingresa el nuevo código de barras."
+    if anterior == nuevo:
+        return "El nuevo código es igual al código actual."
+    with _cerrojo(), backend()._cerrojo:
+        sv.cargar_inventario.clear()
+        lista = leer_lista(incluir_inactivos=True)
+        if anterior not in lista.get("productos", {}):
+            return "El producto ya no figura en el catálogo. Actualiza la pantalla e inténtalo nuevamente."
+        extra = lista.get("extras", {}).get(anterior, {})
+        sku = str(extra.get("sku", "")).strip()
+        nombre = lista["productos"][anterior][0]
+
+        ws = tabla("inventario")
+        grid = ws.get_all_values()
+        if not grid:
+            return "La hoja de inventario está vacía."
+        head = grid[0]
+        if "CodigoBarras" not in head or "CodigoProducto" not in head:
+            return "El catálogo no contiene las columnas CodigoBarras y CodigoProducto."
+        idx_barra, idx_sku = head.index("CodigoBarras"), head.index("CodigoProducto")
+        filas = []
+        for i, row in enumerate(grid[1:], 2):
+            row = row + [""] * max(0, len(head) - len(row))
+            barra = limpiar_codigo(row[idx_barra]).upper()
+            sku_fila = str(row[idx_sku]).strip()
+            if (sku and sku_fila.upper() == sku.upper() and barra == anterior) or (not sku and barra == anterior):
+                filas.append((i, row))
+        if not filas:
+            return "No se encontró la fila oficial del producto. No se realizó ningún cambio."
+
+        # Un código no puede quedar asignado a otro SKU/producto.
+        for i, row in enumerate(grid[1:], 2):
+            row = row + [""] * max(0, len(head) - len(row))
+            existente = limpiar_codigo(row[idx_barra]).upper()
+            otro_sku = str(row[idx_sku]).strip()
+            if existente == nuevo and (not sku or otro_sku.upper() != sku.upper()):
+                return f"El código {nuevo} ya está asignado a otro producto (SKU: {otro_sku or 'sin SKU'})."
+
+        # Actualiza las filas que representan exactamente ese SKU y código anterior.
+        for numero, row in filas:
+            row[idx_barra] = nuevo
+            ws.update(f"A{numero}", [row], value_input_option="RAW")
+
+        # Mantiene la referencia histórica de conteos y registra una bitácora exclusiva.
+        lista.setdefault("alias", {})[anterior] = nuevo
+        extra = lista.setdefault("extras", {}).pop(anterior, extra)
+        fila = dict(extra.get("fila", {}))
+        fila["CODIGO BARRAS"] = nuevo
+        extra["fila"] = fila
+        lista["extras"][nuevo] = extra
+        registro_id = hashlib.sha1(f"{sku}|{anterior}|{nuevo}|{ahora().isoformat()}".encode()).hexdigest()[:16]
+        lista.setdefault("codigos_barras", {})[registro_id] = {
+            "anterior": anterior, "nuevo": nuevo, "sku": sku, "nombre": nombre,
+            "fecha": ahora().strftime("%d/%m/%Y %H:%M"),
+            "usuario": st.session_state.usuario.get("Usuario", ""), "hecho": False
+        }
+        escribir_lista(lista)
+        sv.actualizar_datos()
+        sv.registrar_auditoria("CAMBIO_CODIGO_BARRAS", f"{anterior} → {nuevo} · {nombre} · SKU {sku}")
+        st.session_state.pop("precio_producto", None)
+    return None
+
+
+def pantalla_actualizar_codigo_barras():
+    """Búsqueda manual y corrección de código durante el flujo de inventario."""
+    if not permisos.tiene(st.session_state.usuario, "contar"):
+        return
+    lista = leer_lista(incluir_inactivos=True)
+    productos = lista.get("productos", {})
+    if not productos:
+        return
+    with st.expander("¿No puedes escanear? Buscar producto y actualizar código de barras", expanded=False):
+        st.caption("Busca el producto por nombre o código. Esta opción solo cambia el código de barras; conserva el resto de sus datos.")
+        consulta = st.text_input("Buscar producto", key="pm_buscar_producto_codigo",
+                                 placeholder="Escribe el nombre, SKU o código actual")
+        q = limpio(consulta.strip())
+        opciones = []
+        for cod, datos_prod in productos.items():
+            nombre = str(datos_prod[0])
+            sku = str(lista.get("extras", {}).get(cod, {}).get("sku", ""))
+            texto = f"{nombre} · {cod}" + (f" · SKU {sku}" if sku else "")
+            if not q or q in limpio(f"{nombre} {cod} {sku}"):
+                opciones.append((texto, cod))
+        opciones.sort(key=lambda x: limpio(x[0]))
+        if not opciones:
+            st.warning("No encontramos productos con esa búsqueda.")
+            return
+        etiquetas = [x[0] for x in opciones]
+        elegido = st.selectbox("Selecciona el producto", etiquetas, index=None,
+                               placeholder="Selecciona un producto", key="pm_producto_codigo_sel")
+        if elegido:
+            anterior = dict(opciones)[elegido]
+            nombre, _ = productos[anterior]
+            sku = lista.get("extras", {}).get(anterior, {}).get("sku", "")
+            st.info(f"Producto: **{nombre}**  ·  Código actual: `{anterior}`  ·  SKU: `{sku or 'Sin SKU'}`")
+            with st.form("pm_form_cambio_codigo_barras"):
+                nuevo = st.text_input("Nuevo código de barras", placeholder="Escribe o pega el nuevo código")
+                confirmar = st.checkbox("Confirmo que el nuevo código corresponde a este producto.")
+                enviar = st.form_submit_button("Guardar nuevo código", type="primary", use_container_width=True)
+            if enviar:
+                if not confirmar:
+                    st.error("Confirma que el código corresponde al producto.")
+                else:
+                    error = guardar_codigo_barras(anterior, nuevo)
+                    if error:
+                        st.error(error)
+                    else:
+                        st.success("Código de barras actualizado. Se agregó al reporte para actualizar Negosy.")
+                        st.session_state.pop("pm_producto_codigo_sel", None)
+                        st.session_state.pop("pm_buscar_producto_codigo", None)
+                        st.rerun()
+
+
+def marcar_codigo_barras(registro_id):
+    with _cerrojo():
+        lista = leer_historial_lista()
+        registro = lista.get("codigos_barras", {}).get(registro_id)
+        if registro:
+            registro["hecho"] = bool(st.session_state.get(f"pm_cb_hecho_{registro_id}", False))
+            escribir_lista(lista)
+
+
+def pantalla_codigos_barras():
+    titulo_simple("Códigos de barras actualizados")
+    lista = leer_historial_lista()
+    registros = lista.get("codigos_barras", {})
+    if not registros:
+        st.info("Todavía no se han cambiado códigos de barras desde el inventario.")
+        return
+    ver_todos = st.checkbox("Mostrar también los códigos ya actualizados en Negosy", key="pm_cb_ver_todos")
+    pendientes = [(rid, r) for rid, r in reversed(list(registros.items())) if ver_todos or not r.get("hecho")]
+    if not pendientes:
+        st.success("No quedan códigos pendientes de actualizar en Negosy.")
+        return
+    st.caption("Este reporte contiene exclusivamente cambios de códigos de barras. No incluye cambios de precios ni otras ediciones.")
+    filas = []
+    for rid, r in pendientes:
+        filas.append({"Producto": r.get("nombre", ""), "SKU": r.get("sku", ""),
+                      "Código anterior": r.get("anterior", ""), "Código nuevo": r.get("nuevo", ""),
+                      "Fecha": r.get("fecha", ""), "Usuario": r.get("usuario", ""),
+                      "Actualizado en Negosy": "Sí" if r.get("hecho") else "No"})
+        with st.container(border=True):
+            st.markdown(f"**{r.get('nombre', 'Producto')}**")
+            st.write(f"SKU: {r.get('sku') or 'Sin SKU'}")
+            st.write(f"Código anterior: `{r.get('anterior', '')}` → Código nuevo: `{r.get('nuevo', '')}`")
+            st.caption(f"{r.get('fecha', '')} · {r.get('usuario', '')}")
+            st.session_state[f"pm_cb_hecho_{rid}"] = bool(r.get("hecho"))
+            st.checkbox("Ya actualicé este código en Negosy", key=f"pm_cb_hecho_{rid}",
+                        on_change=marcar_codigo_barras, args=(rid,))
+    df = pd.DataFrame(filas)
+    st.dataframe(df, hide_index=True, use_container_width=True)
+    salida = io.BytesIO()
+    with pd.ExcelWriter(salida, engine="openpyxl") as libro:
+        df.to_excel(libro, index=False, sheet_name="Codigos de barras")
+    st.download_button("Descargar lista para Negosy (Excel)", salida.getvalue(),
+                       file_name="codigos_barras_actualizados.xlsx",
+                       mime=MIME_EXCEL, use_container_width=True)
+
 def pdf_etiquetas(etiquetas):
     """Etiquetas de 5 x 2 cm en A4. Recibe (nombre, precio, código, con_barras)."""
     from reportlab.graphics.barcode import code128
@@ -3395,6 +3561,10 @@ if "Sesión" in permitidas:
     PAGINAS["Modificados"] = ("Modificados", pantalla_modificados)
     permitidas.append("Modificados")
 
+if permisos.tiene(st.session_state.usuario, "contar"):
+    PAGINAS["Codigos de barras"] = ("Códigos de barras", pantalla_codigos_barras)
+    permitidas.append("Codigos de barras")
+
 # El cotizador usa el mismo permiso que Precios.
 if "Precios" in permitidas:
     PAGINAS["Caja"] = ("Cotizaciones", pantalla_caja)
@@ -3415,6 +3585,7 @@ def pantalla_contar():
         titulo_simple("Contar")
         st.info("No hay una sesión abierta. Pide a un administrador o supervisor que abra una.")
         return
+    pantalla_actualizar_codigo_barras()
     pantalla_inventario()
 
 
