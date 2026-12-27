@@ -2206,6 +2206,115 @@ def pantalla_sesion_unica():
                 except Exception as exc:
                     mostrar_error_google(exc,"creación de sesión")
 
+def pantalla_productos_pendientes():
+    """Lista los productos del universo de una sesión que nunca recibieron conteo.
+
+    La presencia del registro de conteo determina que el producto fue revisado;
+    StockFisico=0 sigue siendo un conteo válido y no se considera pendiente.
+    """
+    titulo_simple("Productos pendientes de inventariar")
+    try:
+        sesiones = sv.cargar_sesiones()
+        if sesiones is None or sesiones.empty:
+            st.info("Todavía no hay sesiones de inventario para revisar.")
+            return
+
+        registros = list(reversed(sesiones.to_dict("records")))
+        ids = [str(r.get("IdSesion", "")) for r in registros]
+        etiquetas = {
+            str(r.get("IdSesion", "")): (
+                f"{r.get('NombreSesion', 'Sesión')} · {r.get('FechaInicio', '')} · "
+                f"{r.get('Estado', '')}"
+            ) for r in registros
+        }
+        id_sesion = st.selectbox(
+            "Sesión de inventario", ids,
+            format_func=lambda x: etiquetas.get(str(x), str(x)),
+            key="pm_pendientes_sesion"
+        )
+        lista = leer_lista(incluir_inactivos=True)
+        universo = sv.universo_sesion(id_sesion).copy()
+        if universo is None or universo.empty:
+            st.warning("Esta sesión no tiene un catálogo de productos asociado.")
+            return
+
+        conteos = sv.conteos_vigentes(sv.cargar_conteos())
+        if conteos is None or conteos.empty:
+            contados = set()
+        else:
+            de_sesion = conteos[conteos["IdSesion"].astype(str) == str(id_sesion)]
+            contados = set()
+            for r in de_sesion.to_dict("records"):
+                codigo = codigo_vencimiento(
+                    r.get("CodigoBarras") or r.get("CodigoProducto"),
+                    r.get("CodigoProducto"), lista
+                )
+                if codigo:
+                    contados.add(str(codigo).strip().upper())
+
+        pendientes = []
+        for r in universo.to_dict("records"):
+            codigo = codigo_vencimiento(
+                r.get("CodigoBarras") or r.get("CodigoProducto"),
+                r.get("CodigoProducto"), lista
+            )
+            codigo = str(codigo or "").strip().upper()
+            if not codigo or codigo in contados:
+                continue
+            stock = pd.to_numeric(r.get("StockSistema", 0), errors="coerce")
+            pendientes.append({
+                "Código de barras": str(r.get("CodigoBarras", "")),
+                "SKU": str(r.get("CodigoProducto", "")),
+                "Producto": str(r.get("Producto", "")),
+                "Categoría": str(r.get("Categoria", "")),
+                "Stock en sistema": 0 if pd.isna(stock) else float(stock),
+            })
+
+        df = pd.DataFrame(pendientes, columns=[
+            "Código de barras", "SKU", "Producto", "Categoría", "Stock en sistema"
+        ])
+        total = len(universo)
+        cantidad_pendiente = len(df)
+        cantidad_contada = max(total - cantidad_pendiente, 0)
+        porcentaje = round(100 * cantidad_contada / total) if total else 0
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Productos en la sesión", f"{total:,}")
+        c2.metric("Ya inventariados", f"{cantidad_contada:,}")
+        c3.metric("Faltan inventariar", f"{cantidad_pendiente:,}")
+        st.progress(porcentaje / 100, text=f"Avance del inventario: {porcentaje}%")
+        st.caption(
+            "Se considera inventariado todo producto que tenga un registro de conteo, "
+            "incluso si la cantidad física registrada fue 0. La lista corresponde al "
+            "catálogo congelado al abrir la sesión."
+        )
+        if df.empty:
+            st.success("¡Inventario completo! Todos los productos de esta sesión tienen un conteo registrado.")
+            return
+
+        consulta = st.text_input(
+            "Buscar en los pendientes", key="pm_buscar_pendientes",
+            placeholder="Nombre, código de barras o SKU"
+        )
+        if consulta.strip():
+            q = limpio(consulta.strip())
+            mascara = df.astype(str).apply(
+                lambda col: col.map(lambda v: q in limpio(v))
+            ).any(axis=1)
+            vista = df[mascara].copy()
+        else:
+            vista = df.copy()
+        st.caption(f"Mostrando {len(vista):,} de {cantidad_pendiente:,} productos pendientes.")
+        st.dataframe(vista, hide_index=True, use_container_width=True)
+        st.download_button(
+            "Descargar pendientes (Excel)", excel({"Pendientes": df}),
+            file_name="productos_pendientes_inventario.xlsx", mime=MIME_EXCEL,
+            use_container_width=True, key="pm_pendientes_xlsx"
+        )
+    except Exception as exc:
+        errores.registrar_error("productos pendientes de inventariar", exc)
+        st.error("No se pudo construir la lista de pendientes. Revisa la conexión y vuelve a intentarlo.")
+
+
 def diagnostico_duplicados():
     d = _cargar_inventario_original()
     if d.empty:
@@ -3492,13 +3601,13 @@ def ir(ruta):
 GRUPOS = {
     "Tienda": ("Precios", "Caja", "Etiquetas", "Cambios"),
     "Compras": ("Reposición",),
-    "Inventario": ("Sesión", "Inventario", "Vencimientos", "Zonas", "Modificados"),
+    "Inventario": ("Sesión", "Inventario", "Pendientes", "Vencimientos", "Zonas", "Modificados"),
     "Reportes": ("Inicio", "Resultados", "Análisis"),
 }
 ICONOS = {
     "Inicio": "dashboard", "Precios": "sell", "Caja": "request_quote", "Etiquetas": "label",
     "Cambios": "trending_up", "Escáner": "barcode_scanner", "Sesión": "add_box", "Inventario": "inventory_2",
-    "Vencimientos": "event", "Zonas": "grid_view", "Modificados": "edit_note", "Resultados": "fact_check", "Análisis": "bar_chart",
+    "Vencimientos": "event", "Pendientes": "playlist_remove", "Zonas": "grid_view", "Modificados": "edit_note", "Resultados": "fact_check", "Análisis": "bar_chart",
     "Importar datos": "upload_file", "Reposición": "shopping_cart", "Configuración": "settings", "Administración": "group",
     "Seguridad y respaldos": "shield", "Cierre": "task_alt",
 }
@@ -3801,6 +3910,9 @@ PAGINAS["Importar datos"] = ("Importar datos", pantalla_importar_unica)
 PAGINAS["Reposición"] = ("Reposición de productos", pantalla_reposicion)
 PAGINAS["Precios"] = ("Consulta de precios", pantalla_precios_actual)
 PAGINAS["Sesión"] = ("Sesiones", pantalla_sesion_unica)
+if "Sesión" in permitidas:
+    PAGINAS["Pendientes"] = ("Pendientes por inventariar", pantalla_productos_pendientes)
+    permitidas.append("Pendientes")
 if "Importar datos" in permitidas:
     permitidas.append("Reposición")
 
