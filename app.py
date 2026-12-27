@@ -89,18 +89,25 @@ def _pantalla_busqueda_con_estado(sesion):
     # Sheets producto por producto).
     claves_contadas = set()
     nombres_contados = set()
+    detalle_conteos = {}
     try:
         _conteos = sv.conteos_vigentes(sv.cargar_conteos())
         if _conteos is not None and not _conteos.empty and "IdSesion" in _conteos.columns:
             _conteos = _conteos[_conteos["IdSesion"].astype(str) == str(sesion["IdSesion"])]
             for _, _r in _conteos.iterrows():
+                _detalle = {
+                    "fisico": _r.get("StockFisico", 0),
+                    "persona": _r.get("NombreUsuario", _r.get("Usuario", _r.get("UsuarioConteo", "Sin dato"))),
+                }
                 for _col in ("CodigoBarras", "CodigoProducto"):
                     _v = limpiar_codigo(_r.get(_col, ""))
                     if _v:
                         claves_contadas.add(_v.casefold())
+                        detalle_conteos[_v.casefold()] = _detalle
                 _nom = str(_r.get("Producto", "")).strip().casefold()
                 if _nom:
                     nombres_contados.add(_nom)
+                    detalle_conteos["nombre:" + _nom] = _detalle
     except Exception as _exc:
         st.warning(f"No se pudo consultar el estado de los conteos: {_exc}")
 
@@ -119,17 +126,33 @@ def _pantalla_busqueda_con_estado(sesion):
             codigo = limpiar_codigo(producto.get("CodigoBarras", ""))
             sku = limpiar_codigo(producto.get("CodigoProducto", ""))
             nombre = str(producto.get("Producto", "Sin nombre"))
-            _ya_contado = bool((codigo and codigo.casefold() in claves_contadas) or
-                               (sku and sku.casefold() in claves_contadas) or
+            _clave_codigo = codigo.casefold() if codigo else ""
+            _clave_sku = sku.casefold() if sku else ""
+            _clave_nombre = "nombre:" + nombre.strip().casefold()
+            _ya_contado = bool((_clave_codigo and _clave_codigo in claves_contadas) or
+                               (_clave_sku and _clave_sku in claves_contadas) or
                                nombre.strip().casefold() in nombres_contados)
+            _detalle = (detalle_conteos.get(_clave_codigo) or detalle_conteos.get(_clave_sku)
+                        or detalle_conteos.get(_clave_nombre)) if _ya_contado else None
             _borde = "2px solid #16a34a" if _ya_contado else "1px solid #e5e7eb"
             _fondo = "#f0fdf4" if _ya_contado else "#ffffff"
             _marca = "<span style='display:inline-block;margin-left:8px;padding:3px 8px;border-radius:999px;background:#dcfce7;color:#166534;font-size:.72rem;font-weight:700;'>✓ INVENTARIADO</span>" if _ya_contado else ""
             _stock = "Oculto" if _ciego else f"{_mod.limpiar_numero(producto.get('StockSistema',0)):,.0f}"
+            _linea_validacion = ""
+            if _ya_contado and _detalle:
+                _real = "Oculto" if _ciego else f"{_mod.limpiar_numero(_detalle.get('fisico', 0)):,.0f}"
+                _persona = str(_detalle.get("persona", "Sin dato") or "Sin dato").strip()
+                _linea_validacion = (
+                    f"<div style='display:flex;flex-wrap:wrap;gap:7px;margin-top:10px;'>"
+                    f"<span style='background:#fff;border:1px solid #d1d5db;border-radius:8px;padding:5px 9px;font-size:.82rem;color:#374151;'>Stock sistema: <b>{_stock}</b></span>"
+                    f"<span style='background:#dcfce7;border:1px solid #86efac;border-radius:8px;padding:5px 9px;font-size:.82rem;color:#166534;'>Conteo real: <b>{_real}</b></span></div>"
+                    f"<div style='color:#64748b;font-size:.8rem;margin-top:7px;'>Contado por: <b>{html.escape(_persona)}</b></div>"
+                )
             st.markdown(
                 f"<div style='background:{_fondo};border:{_borde};border-radius:16px;padding:16px 18px;margin:10px 0 6px;box-shadow:0 2px 7px rgba(0,0,0,.045);'>"
                 f"<div style='font-weight:700;color:#172033;font-size:1.02rem;'>{html.escape(nombre)}{_marca}</div>"
-                f"<div style='color:#737b87;font-size:.84rem;margin-top:6px;'>Código: {html.escape(str(producto.get('CodigoProducto','')))} · Barras: {html.escape(codigo)} · Stock: {_stock}</div></div>",
+                f"<div style='color:#737b87;font-size:.84rem;margin-top:6px;'>Código: {html.escape(str(producto.get('CodigoProducto','')))} · Barras: {html.escape(codigo)} · Stock: {_stock}</div>"
+                f"{_linea_validacion}</div>",
                 unsafe_allow_html=True,
             )
             _texto_boton = "Ver / seleccionar" if _ya_contado else "Seleccionar"
