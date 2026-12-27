@@ -66,6 +66,86 @@ from inventario.nucleo.esquemas import HEADERS_INVENTARIO
 from inventario.nucleo.backend import num_a_col
 from inventario.pantallas import importar as imp_ui
 
+
+# Resalta en la búsqueda los productos que ya tienen un conteo registrado
+# en la sesión activa. Se sustituye únicamente esta vista; el flujo de conteo
+# y el resto de las pantallas permanecen intactos.
+_mod_conteo = sys.modules.get(pantalla_inventario.__module__)
+
+def _pantalla_busqueda_con_estado(sesion):
+    _mod = _mod_conteo
+    _mod.header("Buscar producto", "Encuentra el producto por nombre, código, descripción o marca")
+    texto = st.text_input("Buscar", placeholder="Ej. Inca Kola, 775..., Coca...")
+    inv_completo = _mod.cargar_inventario()
+    c1, c2 = st.columns(2)
+    with c1:
+        categorias = ["Todas"] + sorted([str(c) for c in inv_completo["Categoria"].dropna().unique() if str(c)]) if not inv_completo.empty else ["Todas"]
+        cat_sel = st.selectbox("Filtrar por categoría", categorias)
+    with c2:
+        sucursales = ["Todas"] + sorted([str(x) for x in inv_completo["Sucursal"].dropna().unique() if str(x)]) if not inv_completo.empty else ["Todas"]
+        suc_sel = st.selectbox("Filtrar por sucursal", sucursales)
+
+    # Una sola lectura de conteos para toda la lista (evita consultar Google
+    # Sheets producto por producto).
+    claves_contadas = set()
+    nombres_contados = set()
+    try:
+        _conteos = sv.conteos_vigentes(sv.cargar_conteos())
+        if _conteos is not None and not _conteos.empty and "IdSesion" in _conteos.columns:
+            _conteos = _conteos[_conteos["IdSesion"].astype(str) == str(sesion["IdSesion"])]
+            for _, _r in _conteos.iterrows():
+                for _col in ("CodigoBarras", "CodigoProducto"):
+                    _v = limpiar_codigo(_r.get(_col, ""))
+                    if _v:
+                        claves_contadas.add(_v.casefold())
+                _nom = str(_r.get("Producto", "")).strip().casefold()
+                if _nom:
+                    nombres_contados.add(_nom)
+    except Exception as _exc:
+        st.warning(f"No se pudo consultar el estado de los conteos: {_exc}")
+
+    df = _mod.buscar_productos(texto)
+    if cat_sel != "Todas":
+        df = df[df["Categoria"] == cat_sel]
+    if suc_sel != "Todas":
+        df = df[df["Sucursal"] == suc_sel]
+
+    if df.empty:
+        st.info("No se encontraron productos.")
+    else:
+        st.caption(f"Mostrando {len(df):,} resultado(s). Los productos con borde verde ya fueron inventariados en esta sesión.")
+        _ciego = _mod.conteo_ciego_usuario(st.session_state.usuario)
+        for idx, producto in df.iterrows():
+            codigo = limpiar_codigo(producto.get("CodigoBarras", ""))
+            sku = limpiar_codigo(producto.get("CodigoProducto", ""))
+            nombre = str(producto.get("Producto", "Sin nombre"))
+            _ya_contado = bool((codigo and codigo.casefold() in claves_contadas) or
+                               (sku and sku.casefold() in claves_contadas) or
+                               nombre.strip().casefold() in nombres_contados)
+            _borde = "2px solid #16a34a" if _ya_contado else "1px solid #e5e7eb"
+            _fondo = "#f0fdf4" if _ya_contado else "#ffffff"
+            _marca = "<span style='display:inline-block;margin-left:8px;padding:3px 8px;border-radius:999px;background:#dcfce7;color:#166534;font-size:.72rem;font-weight:700;'>✓ INVENTARIADO</span>" if _ya_contado else ""
+            _stock = "Oculto" if _ciego else f"{_mod.limpiar_numero(producto.get('StockSistema',0)):,.0f}"
+            st.markdown(
+                f"<div style='background:{_fondo};border:{_borde};border-radius:16px;padding:16px 18px;margin:10px 0 6px;box-shadow:0 2px 7px rgba(0,0,0,.045);'>"
+                f"<div style='font-weight:700;color:#172033;font-size:1.02rem;'>{html.escape(nombre)}{_marca}</div>"
+                f"<div style='color:#737b87;font-size:.84rem;margin-top:6px;'>Código: {html.escape(str(producto.get('CodigoProducto','')))} · Barras: {html.escape(codigo)} · Stock: {_stock}</div></div>",
+                unsafe_allow_html=True,
+            )
+            _texto_boton = "Ver / seleccionar" if _ya_contado else "Seleccionar"
+            if st.button(_texto_boton, key=f"sel_prod_{idx}_{codigo or sku}", use_container_width=True):
+                st.session_state.producto_pendiente = producto.to_dict()
+                st.session_state.codigo_pendiente = codigo or sku
+                st.session_state.modo_inventario = "producto"
+                st.rerun()
+
+    if st.button("📷 Volver al escáner", use_container_width=True):
+        st.session_state.modo_inventario = "scanner"
+        st.rerun()
+
+if _mod_conteo is not None:
+    _mod_conteo.pantalla_busqueda = _pantalla_busqueda_con_estado
+
 # ruta interna -> (nombre visible, pantalla). El orden es el orden del menú.
 PRINCIPALES = {
     "Inicio": ("Panel", pantalla_inicio),
@@ -2287,6 +2367,75 @@ def pantalla_productos_pendientes():
             "incluso si la cantidad física registrada fue 0. La lista corresponde al "
             "catálogo congelado al abrir la sesión."
         )
+        # Los productos cuyo stock de sistema es cero se presentan en un bloque
+        # independiente. El equipo debe confirmar físicamente cada cero antes
+        # de registrarlo como conteo válido en la sesión.
+        ceros = df[pd.to_numeric(df["Stock en sistema"], errors="coerce").fillna(0).eq(0)].copy()
+        if not ceros.empty:
+            st.subheader("Validar productos con stock cero")
+            st.caption(
+                "Marca únicamente los productos que revisaste físicamente y confirmas que "
+                "realmente tienen cero unidades. Al guardar, se registra un conteo físico de 0 "
+                "y dejan de aparecer como pendientes. Puedes dejar sin marcar los que aún no verificaste."
+            )
+            sesion_abierta = sv.obtener_sesion_abierta()
+            puede_validar = bool(sesion_abierta and str(sesion_abierta.get("IdSesion", "")) == str(id_sesion))
+            if not puede_validar:
+                st.info("Para registrar estas verificaciones, esta debe ser la sesión abierta.")
+            with st.form("pm_form_validar_ceros", clear_on_submit=False):
+                seleccionados = []
+                for idx, fila in ceros.reset_index(drop=True).iterrows():
+                    codigo_fila = str(fila.get("Código de barras", "") or fila.get("SKU", ""))
+                    clave_check = hashlib.sha1(f"{id_sesion}|{codigo_fila}".encode()).hexdigest()[:18]
+                    if st.checkbox(
+                        f"{fila.get('Producto', 'Producto')} · Código {codigo_fila}",
+                        key=f"pm_cero_{clave_check}",
+                        disabled=not puede_validar,
+                    ):
+                        seleccionados.append(codigo_fila)
+                confirmar_ceros = st.form_submit_button(
+                    "Confirmar ceros seleccionados", type="primary", use_container_width=True,
+                    disabled=not puede_validar,
+                )
+            if confirmar_ceros:
+                if not seleccionados:
+                    st.warning("Marca al menos un producto que hayas verificado físicamente.")
+                else:
+                    try:
+                        actual = sv.obtener_sesion_abierta()
+                        if not actual or str(actual.get("IdSesion", "")) != str(id_sesion):
+                            raise ValueError("La sesión cambió o ya fue cerrada. Actualiza la pantalla.")
+                        universo_por_codigo = {}
+                        for producto in universo.to_dict("records"):
+                            cod = codigo_vencimiento(
+                                producto.get("CodigoBarras") or producto.get("CodigoProducto"),
+                                producto.get("CodigoProducto"), lista
+                            )
+                            universo_por_codigo[str(cod or "").strip().upper()] = producto
+                        guardados = 0
+                        usuario_actual = st.session_state.usuario
+                        for codigo_fila in seleccionados:
+                            producto = universo_por_codigo.get(str(codigo_fila).strip().upper())
+                            if not producto:
+                                continue
+                            producto = dict(producto)
+                            producto["Sucursal"] = str(actual.get("Sucursal") or SUCURSAL_UNICA)
+                            sv.guardar_conteo(
+                                actual, usuario_actual, producto, 0,
+                                "Verificación de stock cero",
+                                "Verificado físicamente: producto sin unidades (0).", False
+                            )
+                            guardados += 1
+                        if guardados:
+                            for codigo_fila in seleccionados:
+                                clave_check = hashlib.sha1(f"{id_sesion}|{codigo_fila}".encode()).hexdigest()[:18]
+                                st.session_state.pop(f"pm_cero_{clave_check}", None)
+                            refrescar_conteo_sesion()
+                            st.success(f"Se registraron {guardados} productos con stock físico 0.")
+                            st.rerun()
+                    except Exception as exc:
+                        mostrar_error_google(exc, "confirmación de productos con stock cero")
+
         if df.empty:
             st.success("¡Inventario completo! Todos los productos de esta sesión tienen un conteo registrado.")
             return
